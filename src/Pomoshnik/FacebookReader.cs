@@ -169,7 +169,9 @@ sealed class FacebookReader
     BrowserHost.Tab? FindOrOpenTab()
     {
         var tabs = _browser.ListTabs();
-        var home = tabs.FirstOrDefault(t => IsFacebookHome(t.Url));
+        var homeTabs = tabs.Where(t => IsFacebookHome(t.Url)).ToList();
+        // Prefer a logged-in home tab over a stale "Facebook - log in or sign up" tab.
+        var home = homeTabs.FirstOrDefault(t => !IsLoginTitle(t.Title)) ?? homeTabs.FirstOrDefault();
         if (home != null) return home;
         try
         {
@@ -181,6 +183,12 @@ sealed class FacebookReader
             return null;
         }
     }
+
+    static bool IsLoginTitle(string? title) =>
+        !string.IsNullOrEmpty(title) &&
+        (title.Contains("log in", StringComparison.OrdinalIgnoreCase) ||
+         title.Contains("sign up", StringComparison.OrdinalIgnoreCase) ||
+         title.Contains("најав", StringComparison.OrdinalIgnoreCase));
 
     static bool IsFacebookHome(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Host.EndsWith("facebook.com", StringComparison.OrdinalIgnoreCase) &&
@@ -328,26 +336,26 @@ sealed class FacebookReader
 
     static readonly (string Pattern, string One, string Many)[] TimeUnits =
     {
-        (@"s|sec|secs|сек", "секунда", "секунди"),
-        (@"m|min|mins|мин", "минута", "минути"),
-        (@"h|hr|hrs|ч", "час", "часа"),
-        (@"d|д", "ден", "дена"),
-        (@"w|wk|wks|н|нед", "недела", "недели"),
-        (@"y|yr|yrs|г|год", "година", "години"),
+        (@"s|sec|secs|seconds?|сек", "секунда", "секунди"),
+        (@"m|min|mins|minutes?|мин", "минута", "минути"),
+        (@"h|hr|hrs|hours?|ч", "час", "часа"),
+        (@"d|days?|д", "ден", "дена"),
+        (@"w|wk|wks|weeks?|н|нед", "недела", "недели"),
+        (@"y|yr|yrs|years?|г|год", "година", "години"),
     };
 
     static readonly string[] EnglishMonths =
         { "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december" };
 
-    /// <summary>«2h» / «2 ч» → «пред 2 часа»; «Yesterday at 6:30 PM» → «вчера во 18:30»; «December 3 at 10:00 AM» → «3 декември во 10:00».</summary>
+    /// <summary>«2h» / «10 hours ago» / «2 ч» → «пред 10 часа»; «Yesterday at 6:30 PM» → «вчера во 18:30»; «December 3 at 10:00 AM» → «3 декември во 10:00».</summary>
     public static string SpokenTime(string raw)
     {
-        raw = raw.Trim().TrimEnd('.', '·').Trim();
+        raw = raw.Replace('\u00a0', ' ').Replace('\u202f', ' ').Trim().TrimEnd('.', '·').Trim();
         if (raw.Length == 0) return "";
         var lower = raw.ToLowerInvariant();
         if (lower is "just now" or "now" or "сега" or "штотуку") return "сега";
 
-        var compact = Regex.Match(lower, @"^(\d+)\s*([a-zа-ш]+)\.?$");
+        var compact = Regex.Match(lower, @"^(\d+)\s*([a-zа-ш]+)(?:\.|\s+ago)?$");
         if (compact.Success)
         {
             var n = int.Parse(compact.Groups[1].Value);
