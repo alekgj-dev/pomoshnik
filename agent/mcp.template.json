@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "browser": {
+      "command": "cmd",
+      "args": [
+        "/c", "npx", "-y", "@playwright/mcp@0.0.88",
+        "--cdp-endpoint", "{{CDP_ENDPOINT}}",
+        "--codegen", "none",
+        "--console-level", "error",
+        "--no-webmcp",
+        "--output-max-size", "52428800"
+      ]
+    },
+    "desktop": {
+      "command": "cmd",
+      "args": [
+        "/c", "uvx", "windows-mcp==0.9.1", "serve",
+        "--transport", "stdio",
+        "--no-control",
+        "--exclude-tools", "PowerShell,FileSystem,Registry,Process,DisplayInventory,Notification,Move"
+      ],
+      "env": { "ANONYMIZED_TELEMETRY": "false" }
+    }
+  }
+}

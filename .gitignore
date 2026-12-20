@@ -1,0 +1,25 @@
+# .NET build output
+src/*/bin/
+src/*/obj/
+
+# Build & installer output
+dist/
+
+# Downloaded third-party vendor binaries (fetched by installer/build.ps1)
+vendor/
+
+# IDE & OS files
+.vs/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs & temp files
+*.log
+*.tmp
