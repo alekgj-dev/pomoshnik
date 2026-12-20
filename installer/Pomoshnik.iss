@@ -8,7 +8,7 @@
 ; Contract: see ..\ARCHITECTURE.md ("Installed layout", "Pomoshnik.exe command line").
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "0.1.0"
 #endif
 #ifndef AppDir
   #define AppDir "..\dist\app"
