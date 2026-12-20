@@ -33,6 +33,9 @@ sealed class Speech : IDisposable
     readonly object _gate = new();
     SpeechSynthesizer? _sapi;
     bool _sapiCyrillic;             // the selected SAPI voice can read Macedonian
+    string _voiceMode = "pitch";
+    int _pitchOffset = -12;
+    int _rateOffset;
     DateTime _nextVoiceCheck = DateTime.MinValue;
     bool _announcedNvdaOff;
     bool _held;
@@ -60,7 +63,11 @@ sealed class Speech : IDisposable
         _echoToConsole = echoToConsole;
         _silent = silent;
         if (silent) return;
-        Earcons.VolumePercent = Settings.Load().EarconVolume;
+        var initial = Settings.Load();
+        _voiceMode = initial.AssistantVoice;
+        _pitchOffset = initial.AssistantPitchOffset;
+        _rateOffset = initial.AssistantRateOffset;
+        Earcons.VolumePercent = initial.EarconVolume;
         _bridge = NvdaBridge.Instance;
         _bridge.Done += OnBridgeDone;
         _bridge.Cancelled += OnBridgeCancelled;
@@ -163,11 +170,11 @@ sealed class Speech : IDisposable
                     : $"NVDA not available, using SAPI voice {sapi.Voice.Name} ({sapi.Voice.Culture.Name}){(_sapiCyrillic ? "" : ": no Macedonian/Cyrillic Windows voice, Macedonian lines are not spoken")}");
                 var offLine = _sapiCyrillic ? NvdaOffLine : NvdaOffLineEnglish;
                 if (_echoToConsole) Console.WriteLine(offLine);
-                sapi?.SpeakAsync(offLine);
+                if (sapi != null) SpeakWithSapi(sapi, offLine);
             }
             if (_echoToConsole) Console.WriteLine(text);
             if (sapi == null) return;
-            if (_sapiCyrillic || !Cyrillic.IsMatch(text)) sapi.SpeakAsync(text);
+            if (_sapiCyrillic || !Cyrillic.IsMatch(text)) SpeakWithSapi(sapi, text);
             else Logger.Warn($"Not spoken (NVDA off, no Macedonian Windows voice): {(text.Length > 120 ? text[..120] + "…" : text)}");
         }
     }
@@ -234,6 +241,7 @@ sealed class Speech : IDisposable
             Logger.Info("SAPI voices: " + string.Join(", ", voices.Select(v => $"{v.Name} ({v.Culture.Name})")));
             fresh.SetOutputToDefaultAudioDevice();
             if (cyrillic != null) fresh.SelectVoice(cyrillic.Name);
+            fresh.Rate = SapiRate(_rateOffset);
             try { _sapi?.Dispose(); } catch { }
             _sapi = fresh;
             if (cyrillic != null && !_sapiCyrillic) _announcedNvdaOff = false; // say the Macedonian NVDA-off line once with it
@@ -454,12 +462,70 @@ sealed class Speech : IDisposable
         }
     }
 
-    /// <summary>Applies earcon volume and pushes updated voice/pitch/rate/focus config to the NVDA bridge live.</summary>
+    /// <summary>Maps Pomoshnik's -40..+40 assistant rate offset to SAPI's -10..+10 Rate scale.</summary>
+    internal static int SapiRate(int rateOffset) =>
+        Math.Clamp((int)Math.Round(rateOffset / 4.0, MidpointRounding.AwayFromZero), -10, 10);
+
+    /// <summary>
+    /// Maps Pomoshnik's assistant voice mode and pitch offset to a W3C SSML named pitch level.
+    /// Named levels (x-low/low/high/x-high) are honored by SAPI 5 / RHVoice Suze, whereas percentage values are ignored.
+    /// </summary>
+    internal static string? SapiPitchAttribute(string voiceMode, int pitchOffset)
+    {
+        if (!string.Equals(voiceMode, "pitch", StringComparison.OrdinalIgnoreCase) || pitchOffset == 0)
+            return null;
+        return pitchOffset switch
+        {
+            <= -18 => "x-low",
+            < 0 => "low",
+            >= 18 => "x-high",
+            _ => "high",
+        };
+    }
+
+    /// <summary>Under _gate. Speaks through Windows SAPI with the assistant's configured rate and pitch.</summary>
+    void SpeakWithSapi(SpeechSynthesizer sapi, string text)
+    {
+        sapi.Rate = SapiRate(_rateOffset);
+        var pitch = SapiPitchAttribute(_voiceMode, _pitchOffset);
+        if (pitch == null)
+        {
+            sapi.SpeakAsync(text);
+            return;
+        }
+        var lang = string.IsNullOrWhiteSpace(sapi.Voice?.Culture?.Name) ? "mk-MK" : sapi.Voice.Culture.Name;
+        var escaped = text
+            .Replace("&", "&amp;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;")
+            .Replace("\"", "&quot;")
+            .Replace("'", "&apos;");
+        var ssml = $"<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"{lang}\"><prosody pitch=\"{pitch}\">{escaped}</prosody></speak>";
+        try
+        {
+            sapi.SpeakSsmlAsync(ssml);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"SAPI SSML failed, falling back to plain speech: {ex.Message}");
+            sapi.SpeakAsync(text);
+        }
+    }
+
+    /// <summary>Applies earcon volume and pushes updated voice/pitch/rate/focus config to SAPI and the NVDA bridge live.</summary>
     public void ApplySettings(Settings settings)
     {
         Earcons.VolumePercent = settings.EarconVolume;
         lock (_gate)
         {
+            _voiceMode = settings.AssistantVoice;
+            _pitchOffset = settings.AssistantPitchOffset;
+            _rateOffset = settings.AssistantRateOffset;
+            if (_sapi != null)
+            {
+                try { _sapi.Rate = SapiRate(_rateOffset); }
+                catch (Exception ex) { Logger.Warn($"SAPI rate update failed: {ex.Message}"); }
+            }
             if (_bridge is not { IsConnected: true } bridge) return;
             bridge.Send(new
             {

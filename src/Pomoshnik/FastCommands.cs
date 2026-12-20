@@ -78,7 +78,7 @@ static class FastCommands
     /// <summary>What time it is.</summary>
     static readonly string[] TimePhrases =
     {
-        "колку е часот", "колку часот", "колку часот е", "колку е саатот", "колку саатот", "колку е сатот", "колку е часов",
+        "колку е часот", "колку часот", "колку часот е", "колку е часо", "колку е саатот", "колку саатот", "колку е сатот", "колку е часов",
         "колку е часот сега", "колку е сега часот", "часот",
         "what time is it", "whats the time", "what is the time", "the time", "time", "current time",
     };
@@ -118,14 +118,37 @@ static class FastCommands
     /// <summary>Instant voice/NVDA speed, pitch, volume, undo and reset (delegated to SettingsController).</summary>
     static readonly (string Action, string[] Phrases)[] VoiceControlPhrases =
     {
-        ("faster", new[] { "зборувај побрзо", "побрзо зборувај", "зборувај малку побрзо", "talk faster", "speak faster" }),
-        ("slower", new[] { "зборувај побавно", "побавно зборувај", "зборувај малку побавно", "talk slower", "speak slower" }),
-        ("deeper", new[] { "подлабок глас", "зборувај со подлабок глас", "deeper voice" }),
-        ("higher", new[] { "повисок глас", "зборувај со повисок глас", "higher voice" }),
+        ("faster", new[]
+        {
+            "зборувај побрзо", "зборувај по брзо", "побрзо зборувај", "по брзо зборувај",
+            "зборувај малку побрзо", "зборувај малку по брзо",
+            "зборови побрзо", "зборови по брзо",
+            "зборувај побргу", "побргу зборувај", "зборувај малку побргу",
+            "talk faster", "speak faster",
+        }),
+        ("slower", new[]
+        {
+            "зборувај побавно", "зборувај по бавно", "побавно зборувај", "по бавно зборувај",
+            "зборувај малку побавно", "зборувај малку по бавно",
+            "зборови побавно", "зборови по бавно",
+            "зборувај поспоро", "зборувај по споро", "поспоро зборувај", "зборувај малку поспоро",
+            "talk slower", "speak slower",
+        }),
+        ("deeper", new[]
+        {
+            "подлабок глас", "по длабок глас", "зборувај со подлабок глас",
+            "понизок глас", "зборувај со понизок глас", "подлабоко зборувај",
+            "deeper voice",
+        }),
+        ("higher", new[]
+        {
+            "повисок глас", "по висок глас", "зборувај со повисок глас", "повисоко зборувај",
+            "higher voice",
+        }),
         ("same_voice", new[] { "зборувај со истиот глас", "истиот глас како nvda", "same voice as nvda" }),
         ("pitch_voice", new[] { "различен глас", "врати го подлабокиот глас", "different voice" }),
-        ("nvda_faster", new[] { "нека nvda зборува побрзо", "побрз nvda", "nvda faster", "make nvda faster" }),
-        ("nvda_slower", new[] { "нека nvda зборува побавно", "побавен nvda", "nvda slower", "make nvda slower" }),
+        ("nvda_faster", new[] { "нека nvda зборува побрзо", "нека nvda зборува по брзо", "побрз nvda", "nvda побрзо", "nvda faster", "make nvda faster" }),
+        ("nvda_slower", new[] { "нека nvda зборува побавно", "нека nvda зборува по бавно", "нека nvda зборува поспоро", "побавен nvda", "nvda побавно", "nvda поспоро", "nvda slower", "make nvda slower" }),
         ("nvda_louder", new[] { "нека nvda зборува погласно", "погласен nvda", "nvda louder" }),
         ("nvda_quieter", new[] { "нека nvda зборува потивко", "потивок nvda", "nvda quieter" }),
         ("undo", new[] { "врати како што беше", "поништи ја промената", "undo change" }),
