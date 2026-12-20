@@ -21,7 +21,7 @@
 4. Датотеката **PomoshnikSetup.exe**.
 
 Не треба однапред да инсталирате ништо друго. Инсталацијата сама ги проверува и, само ако недостасуваат,
-ги инсталира: Node.js, uv, Google Chrome, Claude Code и NVDA (и македонски глас за Windows).
+ги инсталира: Node.js, uv, Brave (со Google Chrome како резерва), Claude Code и NVDA (и македонски глас за Windows).
 
 ## 2. Предупредување од Windows (SmartScreen)
 
@@ -84,19 +84,21 @@ GitHub; Windows ќе праша за дозвола – кликнете „Да
 
 ## 4. Најава на Gmail, Facebook и YouTube (еднаш)
 
-Помошник користи свој посебен Chrome прелистувач. Во него треба еднаш да се најавите на неговите сметки:
+Помошник користи свој посебен **Brave** прелистувач (со вградено блокирање реклами за YouTube и Facebook, и со посебен
+профил во `%LOCALAPPDATA%\Pomoshnik\brave-profile\`; ако Brave не е инсталиран, автоматски го користи Google Chrome
+како резерва со профил `chrome-profile\`). Во него треба еднаш да се најавите на неговите сметки:
 
 1. Старт мени → **„Помошник – најава на сајтови“** (или штиклирањето на крајот од инсталацијата).
-2. Се отвора Chrome со три јазичиња: Gmail, Facebook, YouTube. Најавете се на секое со **неговите** сметки
+2. Се отвора Brave со три јазичиња: Gmail, Facebook, YouTube. Најавете се на секое со **неговите** сметки
    (штиклирајте „Запомни ме“ / „Stay signed in“ ако се нуди).
-3. Кога ќе завршите, **не мора да го затворате Chrome** – тоа е истиот прелистувач што го користи Помошник.
-   Ако Помошник веќе работи, јазичињата се отвораат во неговиот Chrome.
+3. Кога ќе завршите, **не мора да го затворате Brave** – тоа е истиот прелистувач што го користи Помошник.
+   Ако Помошник веќе работи, јазичињата се отвораат во неговиот Brave.
 
 Ако подоцна некој сајт побара повторна најава, Помошник ќе каже – тогаш повторете ги овие чекори.
 Помошник никогаш не внесува лозинки сам.
 
-Не отворајте го тој профил на Chrome на друг начин (на пр. со копирана кратенка); користете го само
-„Помошник – најава на сајтови“. Помошник сам го пали Chrome кога му треба, а неговите јазичиња и музиката
+Не отворајте го тој профил на прелистувачот на друг начин (на пр. со копирана кратенка); користете го само
+„Помошник – најава на сајтови“. Помошник сам го пали Brave кога му треба, а неговите јазичиња и музиката
 остануваат отворени и кога ќе каже „нов разговор“.
 
 ## 4а. Gmail, Google Calendar и Google Drive преку Claude (препорачано, еднаш)
@@ -147,13 +149,13 @@ GitHub; Windows ќе праша за дозвола – кликнете „Да
   „Ги проверувам пораките.“), за да не молчи додека чека.
 - Време: **„какво ќе биде времето утре?“** – Помошник сам ја проверува прогнозата (Open-Meteo, бесплатно), за
   градот од податоците за него (`city` во profile.json), инаку за Скопје; може да се каже и друг град.
-- Музика: **„пушти Тоше Проески“** – Помошник сам ја наоѓа и пушта песната на YouTube, во позадина (прозорецот
-  на Chrome не излегува напред). **„друга“** – следниот резултат; **„паузирај“**, **„следна“**, **„погласно“**,
+- Музика: **„пушти Тоше Проески“** – Помошник сам ја наоѓа и пушта песната на YouTube, во позадина и без реклами
+  благодарение на Brave (прозорецот на прелистувачот не излегува напред). **„друга“** – следниот резултат; **„паузирај“**, **„следна“**, **„погласно“**,
   **„што свири“** итн.
 - Додека тој зборува и додека Помошник одговара, другите звуци (музика, видео) се стишуваат и потоа се враќаат.
   NVDA не се стишува. Поставка `duckLevel` во `%APPDATA%\Pomoshnik\settings.json`: 0–100, стандардно 15
   (процент од јачината); 100 = исклучено.
-- Помошник работи во позадина: не му го зема прозорецот во кој работи. Chrome на Помошникот излегува напред само
+- Помошник работи во позадина: не му го зема прозорецот во кој работи. Прелистувачот на Помошникот (Brave) излегува напред само
   кога тој тоа ќе го побара („покажи ми“, „дај ми контрола“, „отвори Фејсбук“).
 - **Брзи команди (веднаш, без Claude)** – само ако се кажат сами, без ништо додадено:
   - **„отвори File Explorer“** (или природно: **„сакам да ми го вклучиш File Explorer-от“**), **„отвори го калкулаторот“**,
@@ -185,7 +187,7 @@ GitHub; Windows ќе праша за дозвола – кликнете „Да
    **двапати** = претходна. Држете Ctrl и зборувајте за оваа објава: „опиши ја сликата“, „прочитај ги
    коментарите“, „лајкни“, „напиши коментар …“ (коментарот секогаш прво го чита и прашува).
    **„излези“** или **„доста со Фејсбук“** – крај на читањето.
-2. **Сам со NVDA:** **„отвори Фејсбук“** – Помошник го носи Фејсбук напред во Chrome и кажува „Фејсбук е отворен,
+2. **Сам со NVDA:** **„отвори Фејсбук“** – Помошник го носи Фејсбук напред во Brave и кажува „Фејсбук е отворен,
    ваш е.“ Понатаму тој сам го користи со NVDA.
 3. **Телефон:** апликацијата Facebook на телефон со **TalkBack** (Android) или **VoiceOver** (iPhone) е често
    најлесниот начин за долго листање. Вклучете го читачот на екранот во поставките за пристапност на
@@ -225,7 +227,7 @@ GitHub; Windows ќе праша за дозвола – кликнете „Да
 |---|---|---|
 | `claude` | Claude Code не е пронајден | Прифатете „поправка“ во прозорецот или стартувајте ја инсталацијата повторно |
 | `claude logged in` | Claude не е најавен | Прифатете „поправка“ – ќе се отвори најава; најавете се со **неговата** сметка |
-| `node/npx`, `uvx`, `chrome` | Недостасува програма | Прифатете „поправка“ или стартувајте ја инсталацијата повторно |
+| `node/npx`, `uvx`, `browser` | Недостасува програма (Brave или Chrome) | Прифатете „поправка“ или стартувајте ја инсталацијата повторно |
 | `NVDA running` | NVDA е исклучен | Вклучете го NVDA (Ctrl+Alt+N), па проверете повторно |
 | `Windows Macedonian voice` (WARN) | Нема македонски глас за Windows (потребен само кога NVDA е исклучен) | Стартувајте ја инсталацијата повторно (кликнете „Да“ кога Windows ќе праша) |
 | `NVDA bridge add-on` (WARN) | `missing` = додатокот не е инсталиран; `disabled` = исклучен во NVDA; `not connected` = NVDA не е рестартиран | Стартувајте ја инсталацијата повторно, вклучете го во „Add-on Store“, или рестартирајте го NVDA (NVDA+Q, па Ctrl+Alt+N) |
@@ -271,7 +273,7 @@ computer (Gmail, Facebook, YouTube, programs) and answers out loud through NVDA.
 4. The file **PomoshnikSetup.exe**.
 
 Nothing else has to be installed first. Setup checks for, and installs only if missing:
-Node.js, uv, Google Chrome, Claude Code and NVDA (plus a Macedonian Windows voice).
+Node.js, uv, Brave (with Google Chrome fallback), Claude Code and NVDA (plus a Macedonian Windows voice).
 
 ## 2. Windows SmartScreen warning
 
@@ -328,18 +330,20 @@ Pomoshnik works as before. Remove it in NVDA → Tools → Add-on Store.
 
 ## 4. Signing in to Gmail, Facebook and YouTube (once)
 
-Pomoshnik uses its own separate Chrome profile. Sign in to his accounts there once:
+Pomoshnik uses its own separate **Brave** browser profile (with built-in ad blocking for YouTube and Facebook, stored
+in `%LOCALAPPDATA%\Pomoshnik\brave-profile\`; if Brave is not installed, it automatically falls back to Google Chrome
+with `chrome-profile\`). Sign in to his accounts there once:
 
 1. Start menu → **«Помошник – најава на сајтови»** (Pomoshnik – sign in to sites), or the box at the end of setup.
-2. Chrome opens with Gmail, Facebook and YouTube tabs. Sign in to each with **his** accounts
+2. Brave opens with Gmail, Facebook and YouTube tabs. Sign in to each with **his** accounts
    (tick "Stay signed in" when offered).
-3. When you are done you **do not need to close Chrome** – it is the same browser Pomoshnik uses.
-   If Pomoshnik is already running, the tabs open in its Chrome.
+3. When you are done you **do not need to close Brave** – it is the same browser Pomoshnik uses.
+   If Pomoshnik is already running, the tabs open in its Brave window.
 
 If a site later asks to sign in again, Pomoshnik will say so – repeat these steps. Pomoshnik never types passwords.
 
-Do not open that Chrome profile any other way (e.g. a copied shortcut); only use «Помошник – најава на сајтови».
-Pomoshnik starts Chrome itself when needed, and its tabs and music stay open even after «нов разговор».
+Do not open that browser profile any other way (e.g. a copied shortcut); only use «Помошник – најава на сајтови».
+Pomoshnik starts Brave itself when needed, and its tabs and music stay open even after «нов разговор».
 
 ## 4a. Gmail, Google Calendar and Google Drive through Claude (recommended, once)
 
@@ -388,14 +392,14 @@ deleting email, and changing the calendar or files, are always read back and con
 - Weather: **«какво ќе биде времето утре?»** ("what will the weather be tomorrow?") – Pomoshnik checks the forecast
   itself (Open-Meteo, free) for his city (`city` in profile.json), else Skopje; another town can be named.
 - Music: **«пушти Тоше Проески»** ("play Toše Proeski") – Pomoshnik finds and plays the song on YouTube in the
-  background (Chrome's window does not come to the front). **«друга»** ("another one") – the next result;
+  background without ads via Brave (the browser window does not come to the front). **«друга»** ("another one") – the next result;
   **«паузирај»**, **«следна»**, **«погласно»**, **«што свири»** (pause, next, louder, what's playing) and so on.
 - While he speaks and while Pomoshnik answers, other sound (music, video) is turned down and comes back afterwards.
   NVDA is never turned down. Setting `duckLevel` in `%APPDATA%\Pomoshnik\settings.json`: 0–100, default 15
   (percent of the original volume); 100 turns it off.
-- Pomoshnik works in the background and does not take the window he is working in. Its Chrome comes to the front
-  only when he asks («покажи ми», «дај ми контрола», «отвори Фејсбук»). His own everyday Chrome is a separate
-  program and is never touched.
+- Pomoshnik works in the background and does not take the window he is working in. Its Brave window comes to the front
+  only when he asks («покажи ми», «дај ми контрола», «отвори Фејсбук»). His own everyday browser (Chrome, Brave, Edge,
+  etc.) is a separate process and is never touched.
 - **Instant commands (no Claude)** – only when said on their own, with nothing added:
   - **«отвори File Explorer»** / "open File Explorer" (or natural phrasing like **«сакам да ми го вклучиш File Explorer-от»**),
     **«отвори го калкулаторот»**, **«отвори бележник»**, **«отвори го Word-от»** (also Excel, PowerPoint, Chrome, Edge,
@@ -426,7 +430,7 @@ deleting email, and changing the calendar or files, are always read back and con
    post, **double tap** = previous. Hold Ctrl and speak about the current post: «опиши ја сликата» (describe the
    picture), «прочитај ги коментарите» (read the comments), «лајкни» (like), «напиши коментар …» (comment; always
    read back and confirmed first). **«излези»** or **«доста со Фејсбук»** ends reader mode.
-2. **On his own with NVDA:** **«отвори Фејсбук»** – Pomoshnik brings Facebook to the front in Chrome and says
+2. **On his own with NVDA:** **«отвори Фејсбук»** – Pomoshnik brings Facebook to the front in Brave and says
    «Фејсбук е отворен, ваш е.» ("Facebook is open, it's yours."). From there he uses it himself with NVDA.
 3. **Phone:** the Facebook app on a phone with **TalkBack** (Android) or **VoiceOver** (iPhone) is often the easiest
    way to scroll for a long time. Turn on the screen reader in the phone's accessibility settings and sign in to
@@ -467,7 +471,7 @@ Start menu → **«Помошник – проверка»** (Pomoshnik – chec
 |---|---|---|
 | `claude` | Claude Code not found | Accept the repair offer, or run setup again |
 | `claude logged in` | Claude not signed in | Accept the repair offer – sign in with **his** account |
-| `node/npx`, `uvx`, `chrome` | A program is missing | Accept the repair offer, or run setup again |
+| `node/npx`, `uvx`, `browser` | A program is missing (Brave or Chrome) | Accept the repair offer, or run setup again |
 | `NVDA running` | NVDA is off | Start NVDA (Ctrl+Alt+N) and check again |
 | `Windows Macedonian voice` (WARN) | No Macedonian Windows voice (only needed when NVDA is off) | Run setup again (click "Yes" when Windows asks) |
 | `NVDA bridge add-on` (WARN) | `missing` = not installed; `disabled` = turned off in NVDA; `not connected` = NVDA not restarted yet | Run setup again, enable it in the Add-on Store, or restart NVDA (NVDA+Q, then Ctrl+Alt+N) |

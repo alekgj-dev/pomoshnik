@@ -304,6 +304,6 @@ static class AppTools
         Logger.Info($"focus_browser_tab {tab.Url}: {(focused ? "in front" : "could not take the foreground")}");
         return focused
             ? McpHttpServer.ToolResult.Text("Јазичето е напред и NVDA е на него. Кажи му само кратко дека е отворено и дека е негово (на пример «Фејсбук е отворен, ваш е.»), и не прави ништо повеќе.")
-            : McpHttpServer.ToolResult.Text("Јазичето е избрано, но Windows не дозволи прозорецот да дојде напред. Кажи му да притисне Alt+Tab до прозорецот на Chrome.", true);
+            : McpHttpServer.ToolResult.Text($"Јазичето е избрано, но Windows не дозволи прозорецот да дојде напред. Кажи му да притисне Alt+Tab до прозорецот на {AppPaths.BrowserDisplayName}.", true);
     }
 }

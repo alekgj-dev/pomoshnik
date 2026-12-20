@@ -53,9 +53,14 @@ static class DependencyCheck
             Line(code == 0, "uvx", code == 0 ? output.Trim() : "'uvx --version' failed");
         }
 
-        // Chrome
-        var chrome = AppPaths.FindChrome();
-        Line(chrome != null, "chrome", chrome ?? "Google Chrome not found");
+        // Browser (Brave preferred, Google Chrome fallback)
+        var brave = AppPaths.FindBrave();
+        if (brave != null)
+            Line(true, "browser", $"Brave ({brave})");
+        else if (AppPaths.FindChrome() is { } chrome)
+            Line(true, "browser", $"Google Chrome ({chrome}) [fallback — install Brave for built-in YouTube ad blocking]");
+        else
+            Line(false, "browser", "Neither Brave nor Google Chrome found");
 
         // NVDA
         if (!Speech.Nvda.DllFound)

@@ -3,7 +3,7 @@
     Помошник: checks and installs everything the assistant needs (Windows PowerShell 5.1).
 
 .DESCRIPTION
-    For each dependency in ARCHITECTURE.md (Node.js >= 20, uv, Google Chrome, Claude Code, NVDA):
+    For each dependency in ARCHITECTURE.md (Node.js >= 20, uv, Brave or Google Chrome fallback, Claude Code, NVDA):
     check it, install it only if it is missing, then refresh PATH from the registry.
     Then (optional, a failure is only a warning) the Macedonian Windows voice RHVoice Suze for SAPI,
     which the app uses only when NVDA is off. Then pre-warm the pinned MCP packages from agent\mcp.template.json and make sure
@@ -313,6 +313,30 @@ function Get-UvState {
     return @{ Found = $true; Version = $v; Path = $exe; Dir = $dir; Uvx = $uvx; InPath = (Test-InSessionPath $dir); Ok = [bool]$uvx }
 }
 
+function Get-BraveState {
+    $candidates = New-Object System.Collections.ArrayList
+    foreach ($root in @('HKCU:', 'HKLM:')) {
+        foreach ($sub in @('SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe',
+                           'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\brave.exe')) {
+            try {
+                $val = (Get-ItemProperty -LiteralPath "$root\$sub" -ErrorAction Stop).'(default)'
+                if ($val) { [void]$candidates.Add($val.Trim('"')) }
+            } catch { }
+        }
+    }
+    [void]$candidates.Add((Join-Path $env:ProgramFiles 'BraveSoftware\Brave-Browser\Application\brave.exe'))
+    if (${env:ProgramFiles(x86)}) { [void]$candidates.Add((Join-Path ${env:ProgramFiles(x86)} 'BraveSoftware\Brave-Browser\Application\brave.exe')) }
+    [void]$candidates.Add((Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\Application\brave.exe'))
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            $v = ''
+            try { $v = (Get-Item -LiteralPath $c).VersionInfo.ProductVersion } catch { }
+            return @{ Found = $true; Ok = $true; Path = $c; Version = $v }
+        }
+    }
+    return @{ Found = $false; Ok = $false }
+}
+
 function Get-ChromeState {
     $candidates = New-Object System.Collections.ArrayList
     foreach ($root in @('HKCU:', 'HKLM:')) {
@@ -410,6 +434,21 @@ function Install-NodeMsi {
         return ($code -eq 0 -or $code -eq 3010)
     } catch {
         Write-Log "Node MSI install failed: $_"
+        return $false
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Install-BraveDirect {
+    $tmp = New-TempDir
+    try {
+        $exe = Join-Path $tmp 'BraveBrowserSetup.exe'
+        Say 'Преземам Brave…'
+        Get-Download 'https://laptop-updates.brave.com/latest/winx64' $exe
+        if (-not (Test-Signature $exe 'Brave Software')) { throw 'Brave installer signature is not valid' }
+        $code = Start-Elevated $exe '--silent --install'
+        return ($code -eq 0)
+    } catch {
+        Write-Log "Brave direct install failed: $_"
         return $false
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -523,25 +562,50 @@ function Step-Uv {
     }
 }
 
-function Step-Chrome {
-    Say 'Проверувам Google Chrome… ' -NoNewline
-    $s = Get-ChromeState
-    if ($s.Ok) { Say-Ok "веќе е инсталиран ($($s.Version))"; return }
+function Step-Browser {
+    Say 'Проверувам прелистувач (Brave)… ' -NoNewline
+    $s = Get-BraveState
+    if ($s.Ok) { Say-Ok "Brave веќе е инсталиран ($($s.Version))"; return }
+    if ($CheckOnly) {
+        $c = Get-ChromeState
+        if ($c.Ok) {
+            Say-Warn "Brave не е инсталиран (ќе се користи Chrome како резерва, $($c.Version))"
+            return
+        }
+        Say-Warn 'не е инсталиран'
+        Add-Problem 'Brave (или Google Chrome) недостасува.'
+        return
+    }
     Say-Warn 'не е инсталиран'
-    if ($CheckOnly) { Add-Problem 'Google Chrome недостасува.'; return }
 
-    Say 'Инсталирам Google Chrome…'
-    [void](Install-WithWinget 'Google.Chrome' -Machine)
-    $s = Get-ChromeState
+    Say 'Инсталирам Brave…'
+    [void](Install-WithWinget 'Brave.Brave' -Machine)
+    $s = Get-BraveState
     if (-not $s.Ok) {
+        Say-Warn 'Пробувам на друг начин (директно од brave.com)…'
+        [void](Install-BraveDirect)
+        $s = Get-BraveState
+    }
+    if ($s.Ok) { Say-Ok "Готово. ($($s.Version))"; return }
+
+    $c = Get-ChromeState
+    if ($c.Ok) {
+        Say-Warn 'Brave не се инсталираше; Помошник ќе го користи веќе инсталираниот Google Chrome.'
+        return
+    }
+
+    Say-Warn 'Brave не можеше да се инсталира. Пробувам со Google Chrome како резерва…'
+    [void](Install-WithWinget 'Google.Chrome' -Machine)
+    $c = Get-ChromeState
+    if (-not $c.Ok) {
         Say-Warn 'Пробувам на друг начин (директно од Google)…'
         [void](Install-ChromeMsi)
-        $s = Get-ChromeState
+        $c = Get-ChromeState
     }
-    if ($s.Ok) { Say-Ok "Готово. ($($s.Version))" }
+    if ($c.Ok) { Say-Ok "Готово (Google Chrome $($c.Version) како резерва)." }
     else {
-        Say-Bad 'Google Chrome не можеше да се инсталира.'
-        Add-Problem "Google Chrome не се инсталираше. $NetHint Ако не помогне, инсталирајте го Chrome рачно од google.com/chrome."
+        Say-Bad 'Ниту Brave ниту Google Chrome не можеа да се инсталираат.'
+        Add-Problem "Ниту Brave ниту Google Chrome не се инсталираа. $NetHint Ако не помогне, инсталирајте го Brave рачно од brave.com (или Chrome од google.com/chrome)."
     }
 }
 
@@ -1465,7 +1529,7 @@ try {
 
     Step-Node
     Step-Uv
-    Step-Chrome
+    Step-Browser
     Step-Claude
     Step-Nvda
     # Before the language step: if it stops NVDA, the language step finds NVDA stopped and Start-PendingNvda

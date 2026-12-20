@@ -58,11 +58,24 @@ static class AppPaths
     [DllImport("shell32.dll")]
     static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path);
 
-    /// <summary>Chrome profile used by the agent. POMOSHNIK_CHROME_PROFILE overrides it (tests use a throwaway profile).</summary>
-    public static string ChromeProfileDir =>
-        Environment.GetEnvironmentVariable("POMOSHNIK_CHROME_PROFILE") is { Length: > 0 } custom
-            ? custom
-            : Path.Combine(LocalData, "chrome-profile");
+    /// <summary>
+    /// Browser profile used by the agent (separate folders for Brave and Chrome so they never share encryption/profile state).
+    /// POMOSHNIK_BROWSER_PROFILE or POMOSHNIK_CHROME_PROFILE overrides it (tests use a throwaway profile).
+    /// </summary>
+    public static string ChromeProfileDir
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("POMOSHNIK_BROWSER_PROFILE") is { Length: > 0 } browserCustom)
+                return browserCustom;
+            if (Environment.GetEnvironmentVariable("POMOSHNIK_CHROME_PROFILE") is { Length: > 0 } chromeCustom)
+                return chromeCustom;
+            return Path.Combine(LocalData, FindBrave() != null ? "brave-profile" : "chrome-profile");
+        }
+    }
+
+    /// <summary>Alias for ChromeProfileDir (Brave or Google Chrome profile used by the agent).</summary>
+    public static string BrowserProfileDir => ChromeProfileDir;
 
     /// <summary>
     /// Folder holding system-prompt.md and mcp.template.json: "agent\" next to the exe when installed,
@@ -164,13 +177,14 @@ static class AppPaths
         }
     }
 
-    /// <summary>Installed Google Chrome: App Paths registry first, then the standard install folders.</summary>
-    public static string? FindChrome()
+    /// <summary>Installed Brave browser: App Paths registry first, then the standard install folders.</summary>
+    public static string? FindBrave()
     {
-        const string appPaths = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
+        const string appPaths = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe";
         foreach (var root in new[] { Registry.CurrentUser, Registry.LocalMachine })
         {
-            if (root.OpenSubKey(appPaths)?.GetValue("") is string path && File.Exists(path.Trim('"')))
+            using var key = root.OpenSubKey(appPaths);
+            if (key?.GetValue("") is string path && File.Exists(path.Trim('"')))
                 return path.Trim('"');
         }
         var candidates = new[]
@@ -181,9 +195,41 @@ static class AppPaths
         };
         foreach (var baseDir in candidates)
         {
+            if (string.IsNullOrEmpty(baseDir)) continue;
+            var path = Path.Combine(baseDir, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
+
+    /// <summary>Installed Google Chrome: App Paths registry first, then the standard install folders.</summary>
+    public static string? FindChrome()
+    {
+        const string appPaths = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
+        foreach (var root in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        {
+            using var key = root.OpenSubKey(appPaths);
+            if (key?.GetValue("") is string path && File.Exists(path.Trim('"')))
+                return path.Trim('"');
+        }
+        var candidates = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        };
+        foreach (var baseDir in candidates)
+        {
+            if (string.IsNullOrEmpty(baseDir)) continue;
             var path = Path.Combine(baseDir, "Google", "Chrome", "Application", "chrome.exe");
             if (File.Exists(path)) return path;
         }
         return null;
     }
+
+    /// <summary>Preferred managed browser: Brave if installed, otherwise Google Chrome.</summary>
+    public static string? FindBrowser() => FindBrave() ?? FindChrome();
+
+    /// <summary>Display name of the active managed browser ("Brave" or "Google Chrome").</summary>
+    public static string BrowserDisplayName => FindBrave() != null ? "Brave" : "Google Chrome";
 }

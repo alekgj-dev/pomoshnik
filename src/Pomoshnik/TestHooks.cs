@@ -643,13 +643,14 @@ static class TestHooks
 
     static IEnumerable<string> ChromeInstances()
     {
-        using var searcher = new System.Management.ManagementObjectSearcher("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'chrome.exe'");
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Name, ProcessId, CommandLine FROM Win32_Process WHERE Name = 'brave.exe' OR Name = 'chrome.exe'");
         foreach (var p in searcher.Get())
         {
             var cmd = p["CommandLine"] as string ?? "";
             if (cmd.Contains("--type=")) continue;
             var dir = System.Text.RegularExpressions.Regex.Match(cmd, "--user-data-dir=\"?([^\"]+?)\"?( --|$)").Groups[1].Value;
-            yield return $"pid {p["ProcessId"]} profile {(dir.Length > 0 ? dir : "(his default profile)")}";
+            yield return $"{p["Name"]} pid {p["ProcessId"]} profile {(dir.Length > 0 ? dir : "(his default profile)")}";
         }
     }
 }

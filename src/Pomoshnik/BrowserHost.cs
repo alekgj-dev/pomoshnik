@@ -31,8 +31,8 @@ sealed class BrowserHost
         public string SpokenMessage { get; } = spokenMessage;
     }
 
-    public static string NoChromeLine => "Не го најдов Google Chrome. " + Helper.ContactLine();
-    public const string ChromeBlockedLine = "Прелистувачот на помошникот е веќе отворен на друг начин. Затворете го Chrome и обидете се повторно.";
+    public static string NoChromeLine => "Не најдов Brave ни Google Chrome. " + Helper.ContactLine();
+    public const string ChromeBlockedLine = "Прелистувачот на помошникот е веќе отворен на друг начин. Затворете го прелистувачот и обидете се повторно.";
 
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
@@ -43,7 +43,7 @@ sealed class BrowserHost
     /// </summary>
     internal sealed class Hooks
     {
-        public Func<string?> FindChrome { get; init; } = AppPaths.FindChrome;
+        public Func<string?> FindChrome { get; init; } = AppPaths.FindBrowser;
         public Func<string, IReadOnlyList<string>, Process?> Launch { get; init; } = StartWithoutFocus;
         public Func<int, bool> IsAlive { get; init; } = BrowserHost.IsAlive;
         public Func<IReadOnlyList<int>> ProfileBrowserProcesses { get; init; } = FindProfileBrowserProcesses;
@@ -108,16 +108,17 @@ sealed class BrowserHost
                 return false;
             }
             using var startLock = AcquireStartLock(_env.StartTimeout * 2 + TimeSpan.FromSeconds(15))
-                ?? throw new BrowserException(ChromeBlockedLine, "another Pomoshnik process is still starting Chrome");
+                ?? throw new BrowserException(ChromeBlockedLine, $"another Pomoshnik process is still starting {AppPaths.BrowserDisplayName}");
             if (_env.IsAlive(Port))
             {
                 _lastPortOkUtc = DateTime.UtcNow;
-                Logger.Info("Chrome was started by another Pomoshnik process");
+                Logger.Info($"{AppPaths.BrowserDisplayName} was started by another Pomoshnik process");
                 if (foreground) BringChromeToFront();
                 return false;
             }
 
-            var chrome = _env.FindChrome() ?? throw new BrowserException(NoChromeLine, "Chrome not found");
+            var chrome = _env.FindChrome() ?? throw new BrowserException(NoChromeLine, "Neither Brave nor Google Chrome found");
+            var browserExe = Path.GetFileName(chrome);
             Directory.CreateDirectory(AppPaths.ChromeProfileDir);
             for (int attempt = 1; attempt <= 2; attempt++)
             {
@@ -133,10 +134,10 @@ sealed class BrowserHost
                     if (foreground) BringChromeToFront();
                     return true;
                 }
-                Logger.Warn($"Chrome start attempt {attempt} failed (port {Port})");
+                Logger.Warn($"{browserExe} start attempt {attempt} failed (port {Port})");
             }
-            // Chrome was already running on this profile without our port and could not be stopped, or does not start.
-            throw new BrowserException(ChromeBlockedLine, $"Chrome did not open port {Port} within {_env.StartTimeout.TotalSeconds} s (2 attempts)");
+            // Browser was already running on this profile without our port and could not be stopped, or does not start.
+            throw new BrowserException(ChromeBlockedLine, $"{browserExe} did not open port {Port} within {_env.StartTimeout.TotalSeconds} s (2 attempts)");
         }
     }
 
@@ -149,7 +150,7 @@ sealed class BrowserHost
         var stray = _env.ProfileBrowserProcesses();
         if (stray.Count == 0) return false;
         for (int i = 0; i < 12; i++) { if (_env.IsAlive(Port)) return true; Thread.Sleep(250); }
-        Logger.Warn($"Chrome is running on the profile without answering on port {Port} (pid {string.Join(", ", stray)}); stopping it");
+        Logger.Warn($"{AppPaths.BrowserDisplayName} is running on the profile without answering on port {Port} (pid {string.Join(", ", stray)}); stopping it");
         foreach (var pid in stray) _env.Kill(pid);
         for (int i = 0; i < 20 && _env.ProfileBrowserProcesses().Count > 0; i++) Thread.Sleep(250);
         return false;
@@ -176,7 +177,8 @@ sealed class BrowserHost
         args.AddRange(initialUrls ?? Array.Empty<string>());
 
         SavePort(Port);
-        Logger.Info($"Starting Chrome on 127.0.0.1:{Port} with profile {AppPaths.ChromeProfileDir}");
+        var browserExe = Path.GetFileName(chrome);
+        Logger.Info($"Starting {browserExe} on 127.0.0.1:{Port} with profile {AppPaths.ChromeProfileDir}");
         _process?.Dispose();
         _process = _env.Launch(chrome, args);
         DateTime? exitedAt = null;
@@ -184,7 +186,7 @@ sealed class BrowserHost
         {
             _process.EnableRaisingEvents = true;
             var pid = _process.Id;
-            _process.Exited += (_, _) => Logger.Info($"Chrome process {pid} exited");
+            _process.Exited += (_, _) => Logger.Info($"{browserExe} process {pid} exited");
         }
 
         var deadline = DateTime.Now + _env.StartTimeout;
@@ -193,7 +195,7 @@ sealed class BrowserHost
             Thread.Sleep(250);
             if (_env.IsAlive(Port))
             {
-                Logger.Info("Chrome DevTools endpoint is up");
+                Logger.Info($"{browserExe} DevTools endpoint is up");
                 if (restoreFocus && _env.RestoreFocus) GiveFocusBackAfterStart(previous);
                 return true;
             }
@@ -238,7 +240,7 @@ sealed class BrowserHost
         {
             return new MutexRelease(mutex); // a process died while starting Chrome: the lock is ours now
         }
-        Logger.Warn("Chrome start lock not acquired within " + timeout.TotalSeconds + " s");
+        Logger.Warn($"{AppPaths.BrowserDisplayName} start lock not acquired within {timeout.TotalSeconds} s");
         mutex.Dispose();
         return null;
     }
@@ -259,7 +261,7 @@ sealed class BrowserHost
             Directory.CreateDirectory(AppPaths.ChromeProfileDir);
             File.WriteAllText(PortFile, port.ToString());
         }
-        catch (IOException ex) { Logger.Error("Could not save the Chrome port", ex); }
+        catch (IOException ex) { Logger.Error($"Could not save the {AppPaths.BrowserDisplayName} port", ex); }
     }
 
     /// <summary>The port in the profile's DevToolsActivePort file (written by Chrome for --remote-debugging-port=0).</summary>
@@ -281,11 +283,11 @@ sealed class BrowserHost
         {
             using var p = Process.GetProcessById(pid);
             p.Kill(entireProcessTree: true);
-            Logger.Info($"Stopped Chrome process {pid} (our profile)");
+            Logger.Info($"Stopped {AppPaths.BrowserDisplayName} process {pid} (our profile)");
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            Logger.Warn($"Could not stop Chrome process {pid}: {ex.Message}");
+            Logger.Warn($"Could not stop {AppPaths.BrowserDisplayName} process {pid}: {ex.Message}");
         }
     }
 
@@ -402,7 +404,7 @@ sealed class BrowserHost
     {
         ActivateTab(tab);
         var window = WindowFocus.FindAgentChromeWindow(BrowserProcessId(), tab.Title);
-        if (WindowFocus.UnminimizeWithoutFocus(window)) Logger.Info("Agent Chrome was minimized; shown again without focus so media can start");
+        if (WindowFocus.UnminimizeWithoutFocus(window)) Logger.Info($"Agent {AppPaths.BrowserDisplayName} was minimized; shown again without focus so media can start");
     }
 
     /// <summary>
@@ -433,7 +435,7 @@ sealed class BrowserHost
         return _browserPid;
     }
 
-    /// <summary>Every chrome.exe browser process (no --type=) whose command line has our --user-data-dir.</summary>
+    /// <summary>Every brave.exe or chrome.exe browser process (no --type=) whose command line has our --user-data-dir.</summary>
     static IReadOnlyList<int> FindProfileBrowserProcesses()
     {
         var found = new List<int>();
@@ -441,7 +443,7 @@ sealed class BrowserHost
         {
             var profile = Path.TrimEndingDirectorySeparator(AppPaths.ChromeProfileDir);
             using var searcher = new System.Management.ManagementObjectSearcher(
-                "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'chrome.exe'");
+                "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'brave.exe' OR Name = 'chrome.exe'");
             foreach (var process in searcher.Get())
             {
                 var commandLine = process["CommandLine"] as string ?? "";
@@ -453,7 +455,7 @@ sealed class BrowserHost
         }
         catch (Exception ex)
         {
-            Logger.Error("Could not find the agent Chrome process", ex);
+            Logger.Error($"Could not find the agent {AppPaths.BrowserDisplayName} process", ex);
         }
         return found;
     }
@@ -492,7 +494,7 @@ sealed class BrowserHost
         var startup = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>(), dwFlags = STARTF_USESHOWWINDOW, wShowWindow = SW_SHOWNOACTIVATE };
         if (!CreateProcess(null, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref startup, out var info))
         {
-            Logger.Warn($"CreateProcess for Chrome failed ({Marshal.GetLastWin32Error()}), using ShellExecute");
+            Logger.Warn($"CreateProcess for {Path.GetFileName(exe)} failed ({Marshal.GetLastWin32Error()}), using ShellExecute");
             var psi = new ProcessStartInfo(exe) { UseShellExecute = true };
             foreach (var arg in args) psi.ArgumentList.Add(arg);
             return Process.Start(psi);
