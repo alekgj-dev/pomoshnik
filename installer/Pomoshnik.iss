@@ -40,6 +40,7 @@ ShowLanguageDialog=no
 WizardStyle=modern
 OutputDir=..\dist
 OutputBaseFilename={#OutputName}
+SetupIconFile=..\src\Pomoshnik\pomoshnik.ico
 Compression=lzma2/max
 SolidCompression=yes
 UninstallDisplayName=Помошник
@@ -92,6 +93,8 @@ mk.KeyDialogCaption=ElevenLabs клуч
 mk.BtnOk=Прифати
 mk.BtnCancel=Откажи
 mk.RunBrowser=Отвори прелистувач за најава на сајтови (Gmail, Facebook, YouTube)
+mk.RunBrowserRelogin=Отвори прелистувач за ПОВТОРНА најава на сајтови (Gmail, Facebook, YouTube)
+mk.ReloginNote=ВАЖНО (надградба): Помошник сега користи свој нов прелистувач Brave наместо Chrome, па најавите од претходно НЕ важат. Еднаш најавете се повторно на Gmail, Facebook и YouTube (точка 1 подолу).%n%n
 mk.RunConnectors=Отвори ги врските на Claude (Gmail, Календар, Drive)
 mk.RunApp=Стартувај го Помошник
 mk.IconApp=Помошник
@@ -129,7 +132,7 @@ Name: "{group}\{cm:IconUninstall}"; Filename: "{uninstallexe}"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Pomoshnik"; ValueData: """{app}\{#AppExe}"""; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\{#AppExe}"; Parameters: "--open-browser-profile"; Description: "{cm:RunBrowser}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\{#AppExe}"; Parameters: "--open-browser-profile"; Description: "{code:RunBrowserDescription}"; Flags: postinstall nowait skipifsilent
 ; Connectors are per Claude account: the helper connects Gmail/Calendar/Drive on claude.ai in his normal browser.
 Filename: "https://claude.ai/settings/connectors"; Description: "{cm:RunConnectors}"; Flags: postinstall shellexec nowait skipifsilent
 ; Setup's own environment predates Node.js/uv/Claude being installed; Pomoshnik.exe rebuilds PATH
@@ -186,6 +189,73 @@ begin
   end;
 end;
 
+{ An upgrade from a version that used Google Chrome: %LOCALAPPDATA%\Pomoshnik\chrome-profile exists and
+  brave-profile does not yet (decided before the files are installed). Once Brave is installed the app uses the new
+  brave-profile, where he is not signed in to any site: the finish page asks the helper to sign in again once. }
+var
+  UpgradeFromChromeProfile: Boolean;
+
+function BraveInstalled(): Boolean;
+var
+  Path: String;
+begin
+  Result := RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe', '', Path) and FileExists(Path);
+  if not Result then
+    Result := RegQueryStringValue(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe', '', Path) and FileExists(Path);
+  if not Result then
+    Result := FileExists(ExpandConstant('{commonpf64}\BraveSoftware\Brave-Browser\Application\brave.exe')) or
+              FileExists(ExpandConstant('{commonpf32}\BraveSoftware\Brave-Browser\Application\brave.exe')) or
+              FileExists(ExpandConstant('{localappdata}\BraveSoftware\Brave-Browser\Application\brave.exe'));
+end;
+
+function NeedsRelogin(): Boolean;
+begin
+  Result := UpgradeFromChromeProfile and BraveInstalled();
+end;
+
+function RunBrowserDescription(Param: String): String;
+begin
+  if NeedsRelogin() then
+    Result := CustomMessage('RunBrowserRelogin')
+  else
+    Result := CustomMessage('RunBrowser');
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and NeedsRelogin() then
+  begin
+    Log('Upgrade from the Chrome profile: asking for a new sign-in in Brave');
+    WizardForm.FinishedLabel.Caption := CustomMessage('ReloginNote') + WizardForm.FinishedLabel.Caption;
+    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    WizardForm.RunList.Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(8);
+  end;
+end;
+
+{ The Brave policies install-deps.ps1 sets (HKCU\Software\Policies\BraveSoftware\Brave): removed on uninstall,
+  only where they still hold the value Pomoshnik set. }
+procedure RemoveBravePolicy(const Name: String; Value: Cardinal);
+var
+  Current: Cardinal;
+begin
+  if RegQueryDWordValue(HKCU, 'Software\Policies\BraveSoftware\Brave', Name, Current) and (Current = Value) then
+    RegDeleteValue(HKCU, 'Software\Policies\BraveSoftware\Brave', Name);
+end;
+
+procedure RemoveBravePolicies();
+begin
+  RemoveBravePolicy('BraveRewardsDisabled', 1);
+  RemoveBravePolicy('BraveWalletDisabled', 1);
+  RemoveBravePolicy('BraveVPNDisabled', 1);
+  RemoveBravePolicy('BraveAIChatEnabled', 0);
+  RemoveBravePolicy('BraveNewsDisabled', 1);
+  RemoveBravePolicy('BraveTalkDisabled', 1);
+  RemoveBravePolicy('BravePlaylistEnabled', 0);
+  RemoveBravePolicy('TorDisabled', 1);
+  RegDeleteKeyIfEmpty(HKCU, 'Software\Policies\BraveSoftware\Brave');
+  RegDeleteKeyIfEmpty(HKCU, 'Software\Policies\BraveSoftware');
+end;
+
 procedure StopRunningApp();
 var
   ResultCode: Integer;
@@ -199,6 +269,9 @@ var
   Text: String;
 begin
   KeyAlreadySaved := SettingsHasKey();
+  UpgradeFromChromeProfile := DirExists(ExpandConstant('{localappdata}\Pomoshnik\chrome-profile')) and
+                              not DirExists(ExpandConstant('{localappdata}\Pomoshnik\brave-profile'));
+  Log('Upgrade from the Chrome profile: ' + IntToStr(Ord(UpgradeFromChromeProfile)));
   Text := CustomMessage('KeyPageText');
   if KeyAlreadySaved then
     Text := Text + CustomMessage('KeyPageAlreadySaved');
@@ -410,6 +483,7 @@ var
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
+  RemoveBravePolicies();
   Roaming := ExpandConstant('{userappdata}\Pomoshnik');
   Local := ExpandConstant('{localappdata}\Pomoshnik');
   if UninstallSilent() or not (DirExists(Roaming) or DirExists(Local)) then

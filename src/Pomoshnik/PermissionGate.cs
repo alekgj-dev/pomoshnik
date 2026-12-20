@@ -62,6 +62,7 @@ sealed class PermissionGate
             ToolRules.Kind.Confirm => Decision.Asking(DescribeAlwaysConfirmed(toolName, input)),
             ToolRules.Kind.Connector => CheckConnector(toolName, input),
             _ when toolName == "WebFetch" => CheckWebFetch(input),
+            _ when toolName is "Read" or "Glob" or "Grep" or "Write" or "Edit" => CheckFiles(toolName, input),
             _ when toolName.StartsWith("mcp__pomoshnik__", StringComparison.Ordinal) =>
                 CheckPomoshnik(toolName["mcp__pomoshnik__".Length..], input),
             _ when toolName.StartsWith("mcp__browser__", StringComparison.Ordinal) =>
@@ -70,6 +71,138 @@ sealed class PermissionGate
                 CheckDesktop(toolName["mcp__desktop__".Length..], input),
             _ => Decision.Denied(ToolRules.NotAllowedReason),
         };
+    }
+
+    // ---------------------------------------------------------------- Claude Code's file tools
+
+    /// <summary>Programs, scripts and shortcuts: never written or changed (a page or an email could ask for one).</summary>
+    static readonly HashSet<string> NeverWrite = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".dll", ".com", ".scr", ".msi", ".msp", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse",
+        ".wsf", ".wsh", ".hta", ".lnk", ".url", ".reg", ".inf", ".cpl", ".jar", ".py", ".pyw", ".sys", ".drv", ".ocx", ".appref-ms",
+    };
+
+    const string OutsideFilesReason =
+        "Таа патека е надвор од неговите папки (системски, програмски или скриени папки, AppData). Работи само во неговите папки: " +
+        "Desktop, Документи, Преземања и другите во корисничката папка. Дај цела патека, на пример C:\\Users\\<име>\\Desktop.";
+
+    /// <summary>
+    /// Read, Glob, Grep: allowed inside his folders. Write: a new file is allowed, replacing an existing one is read back
+    /// and confirmed. Edit: read back and confirmed. Never outside DocumentScope, never programs or scripts.
+    /// </summary>
+    static Decision CheckFiles(string tool, JsonObject input)
+    {
+        var path = Str(input, tool is "Glob" or "Grep" ? "path" : "file_path").Trim();
+        if (path.Length == 0 || !Path.IsPathFullyQualified(path)) return Decision.Denied(OutsideFilesReason);
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch (Exception) { return Decision.Denied(OutsideFilesReason); }
+        var name = Path.GetFileName(full);
+        bool isDir = tool is "Glob" or "Grep" && Directory.Exists(full);
+        var dir = isDir ? full : Path.GetDirectoryName(full) ?? "";
+        // Write may create new folders on the way (a new folder in Documents), but only in his folders.
+        bool inScope = tool == "Write" && !File.Exists(full)
+            ? DocumentScope.MayCreate(full)
+            : DocumentScope.FolderInScope(dir) && (isDir || !name.StartsWith('.'));
+        if (!inScope) return Decision.Denied(OutsideFilesReason);
+        if (tool is "Read" or "Glob" or "Grep") return Decision.Allowed;
+
+        if (NeverWrite.Contains(Path.GetExtension(name)))
+            return Decision.Denied(NeverWriteReason);
+        var place = DocumentScope.Place(full);
+        if (tool == "Write")
+            return File.Exists(full)
+                ? Decision.Asking($"Ќе ја заменам целата содржина на датотеката „{name}“, во {place}.")
+                : Decision.Allowed;
+        return Decision.Asking($"Ќе ја изменам датотеката „{name}“, во {place}.");
+    }
+
+    /// <summary>Windows-MCP resolves a relative path from the Desktop; so does the check, to judge the real target.</summary>
+    static string? ResolveDesktopPath(string path)
+    {
+        path = path.Trim().Trim('"');
+        if (path.Length == 0) return null;
+        try
+        {
+            if (path == "~" || path.StartsWith("~/") || path.StartsWith("~\\"))
+                path = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + path[1..];
+            if (!Path.IsPathRooted(path))
+                path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), path);
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception) { return null; }
+    }
+
+    static bool Flag(JsonObject input, string name) =>
+        Bool(input, name) || ScalarStr(input, name).Trim().ToLowerInvariant() is "1" or "yes" or "да";
+
+    /// <summary>
+    /// Windows-MCP FileSystem, only inside his folders: read, list, search and info free; write as Write (a new file
+    /// free, changing one asked); copy and move free unless they replace something (asked); his profile, Desktop,
+    /// Documents and the other known folders are never moved; a program or script name is never made by a rename;
+    /// delete is refused here (permanent) in favour of delete_to_recycle_bin.
+    /// </summary>
+    static Decision CheckFileSystem(JsonObject input)
+    {
+        var mode = Str(input, "mode").Trim().ToLowerInvariant();
+        var src = ResolveDesktopPath(Str(input, "path"));
+        if (src == null) return Decision.Denied(OutsideFilesReason);
+        switch (mode)
+        {
+            case "read":
+            case "info":
+                return DocumentScope.ExistingInScope(src) ? Decision.Allowed : Decision.Denied(OutsideFilesReason);
+            case "list":
+            case "search":
+                return DocumentScope.FolderInScope(src) ? Decision.Allowed : Decision.Denied(OutsideFilesReason);
+            case "write":
+            {
+                if (!DocumentScope.MayCreate(src) && !DocumentScope.ExistingInScope(src)) return Decision.Denied(OutsideFilesReason);
+                if (NeverWrite.Contains(Path.GetExtension(src))) return Decision.Denied(NeverWriteReason);
+                if (!File.Exists(src)) return Decision.Allowed;
+                return Decision.Asking(Flag(input, "append")
+                    ? $"Ќе додадам текст на крајот од датотеката „{Path.GetFileName(src)}“, во {DocumentScope.Place(src)}."
+                    : $"Ќе ја заменам целата содржина на датотеката „{Path.GetFileName(src)}“, во {DocumentScope.Place(src)}.");
+            }
+            case "copy":
+            case "move":
+            {
+                if (!DocumentScope.ExistingInScope(src)) return Decision.Denied(OutsideFilesReason);
+                var dst = ResolveDesktopPath(Str(input, "destination"));
+                if (dst == null) return Decision.Denied("Недостасува целната патека (destination): цела патека со новото име.");
+                bool dstExists = File.Exists(dst) || Directory.Exists(dst);
+                if (!(dstExists ? DocumentScope.ExistingInScope(dst) : DocumentScope.MayCreate(dst))) return Decision.Denied(OutsideFilesReason);
+                if (mode == "move" && DocumentScope.IsRootOrKnownFolder(src))
+                    return Decision.Denied("Неговите главни папки (Desktop, Документи, Преземања…) не ги преместувам. Премести ги датотеките во нив, една по една.");
+                if (File.Exists(src) && NeverWrite.Contains(Path.GetExtension(dst)) &&
+                    !Path.GetExtension(dst).Equals(Path.GetExtension(src), StringComparison.OrdinalIgnoreCase))
+                    return Decision.Denied(NeverWriteReason);
+                if (!dstExists) return Decision.Allowed;
+                if (!Flag(input, "overwrite")) return Decision.Allowed; // the tool refuses by itself; nothing is lost
+                var what = Directory.Exists(dst) ? "папката" : "датотеката";
+                var verb = mode == "move" ? "преместам" : "копирам";
+                return Decision.Asking($"Ќе ја {verb} „{Path.GetFileName(src)}“ и ќе ја заменам постоечката {what} „{Path.GetFileName(dst)}“, во {DocumentScope.Place(dst)}. Старата ќе се изгуби.");
+            }
+            case "delete":
+                return Decision.Denied("Не бришам трајно. Користи delete_to_recycle_bin (pomoshnik): оди во корпата и може да се врати.");
+            default:
+                return Decision.Denied(ToolRules.NotAllowedReason);
+        }
+    }
+
+    const string NeverWriteReason = "Програми, скрипти и кратенки не пишувам. Кажи му го тоа кратко.";
+
+    /// <summary>delete_to_recycle_bin: his files or folders (never a main folder), read back and confirmed.</summary>
+    static Decision CheckRecycle(JsonObject input)
+    {
+        var paths = RecycleBin.ParsePaths(Str(input, "paths"));
+        if (paths.Count == 0) return Decision.Denied("Недостасуваат патеките (paths): цела патека, по една во ред.");
+        foreach (var p in paths)
+        {
+            if (!DocumentScope.ExistingInScope(p)) return Decision.Denied(OutsideFilesReason + $" ({p})");
+            if (DocumentScope.IsRootOrKnownFolder(p)) return Decision.Denied("Неговите главни папки (Desktop, Документи, Преземања…) не ги бришам.");
+        }
+        return Decision.Asking(RecycleBin.Describe(paths));
     }
 
     // ---------------------------------------------------------------- browser
@@ -252,6 +385,7 @@ sealed class PermissionGate
 
     Decision CheckDesktop(string tool, JsonObject input)
     {
+        if (tool == "FileSystem") return CheckFileSystem(input);
         var window = ForegroundWindowTitle();
         switch (tool)
         {
@@ -353,39 +487,85 @@ sealed class PermissionGate
 
     // ---------------------------------------------------------------- in-app tools (mcp__pomoshnik__*)
 
+    /// <summary>change_setting keys that are harmless and reversible (bounded in SettingsController): allowed at once.</summary>
     static readonly HashSet<string> SafeSettingKeys = new(StringComparer.OrdinalIgnoreCase)
     {
-        "assistantPitchOffset",
-        "assistantRateOffset",
-        "assistantVoice",
-        "nvdaRate",
-        "nvdaVolume",
-        "duckLevel",
-        "sttRealtime",
-        "announceFocusAfterTurn",
-        "autoListenAfterQuestion",
-        "earconVolume",
-        "city",
-        "idleResetMinutes",
+        "assistantPitchOffset", "assistantRateOffset", "assistantVolumeOffset", "assistantVoice", "nvdaRate", "nvdaVolume",
+        "nvdaPitch", "nvdaRateBoost", "duckLevel", "sttRealtime", "announceFocusAfterTurn", "fastCommands",
+        "autoListenAfterQuestion", "earconVolume", "city", "name", "idleResetMinutes", "progressDetail", "acknowledgeTasks",
+        "askAgain", // tightening: he is asked again before something
     };
 
+    /// <summary>change_setting keys the app reads back and confirms first (the label is how the setting is named aloud).</summary>
     static readonly Dictionary<string, string> RiskySettingLabels = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["model"] = "модел",
-        ["effort"] = "ниво на размислување",
-        ["helperName"] = "име на помошникот за поддршка",
-        ["helperPhone"] = "телефон за поддршка",
+        ["model"] = "модел на Claude",
+        ["effort"] = "напор на размислување",
+        ["helperName"] = "име на тој што ви помага",
+        ["helperPhone"] = "телефон на тој што ви помага",
+        ["googleConnectors"] = "Google конектори",
     };
+
+    /// <summary>
+    /// Confirmations he may switch off by voice («не прашувај ме пред лајк»), key → how it is named aloud. Only actions
+    /// that send nothing to anyone, delete nothing and cost nothing. Sending, replying, forwarding, commenting, posting,
+    /// sharing, deleting, paying, buying and ordering can never be switched off (IsNeverOptOut).
+    /// </summary>
+    public static readonly Dictionary<string, string> OptOutCategories = new()
+    {
+        ["calendar"] = "нов или променет настан во календарот без гости, и одговор на покана",
+        ["gmail_organize"] = "средување на пораките во Gmail: ознаки, архивирање, означи како прочитано",
+        ["drive_organize"] = "нова папка или датотека, преименување, преместување и копирање во Google Drive",
+        ["facebook_like"] = "лајк на Фејсбук",
+    };
+
+    public const string NeverOptOutLine =
+        "Пред испраќање, одговарање, препраќање, коментар, објава, споделување, бришење, плаќање и купување секогаш ќе ве прашам; тоа не може да се исклучи.";
+    public static string OptOutChoicesLine =>
+        "Можам да престанам да прашувам само пред: " + string.Join("; ", OptOutCategories.Values) + ".";
+
+    static readonly Regex NeverOptOutWords = new(
+        @"испрат|прати|праќ|одгово|препрат|коментар|објав|сподел|бриш|отстран|плат|плаќ|купи|купув|нарач|" +
+        @"send|reply|forward|comment|post|share|delet|trash|remov|pay|buy|purchas|order|checkout|everything|сè|се\b|сите|секогаш|ништо",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    public static bool IsNeverOptOut(string value) => NeverOptOutWords.IsMatch(value);
+
+    /// <summary>The opt-out category he means («лајк», «календар», "calendar"…), or null (also for anything never allowed).</summary>
+    public static string? ResolveOptOutCategory(string value)
+    {
+        var v = value.Trim().ToLowerInvariant();
+        if (OptOutCategories.ContainsKey(v)) return v;
+        if (IsNeverOptOut(v)) return null;
+        if (Regex.IsMatch(v, @"лајк|like|допаѓа")) return "facebook_like";
+        if (Regex.IsMatch(v, @"календар|calendar|настан|event|покан|invit")) return "calendar";
+        if (Regex.IsMatch(v, @"драјв|drive|датотек|папк|folder|file")) return "drive_organize";
+        if (Regex.IsMatch(v, @"ознак|label|архив|archiv|прочитан|read|сред|organi")) return "gmail_organize";
+        return null;
+    }
+
+    static bool OptedOut(string category)
+    {
+        try { return Settings.Load().ConfirmOptOuts.Contains(category); }
+        catch (Exception ex) { Logger.Error("Reading confirmOptOuts failed", ex); return false; }
+    }
 
     static Decision CheckPomoshnik(string tool, JsonObject input) => tool switch
     {
         "change_setting" => CheckChangeSetting(input),
+        "delete_to_recycle_bin" => CheckRecycle(input),
         _ => Decision.Denied(ToolRules.NotAllowedReason),
     };
 
+    /// <summary>
+    /// change_setting: harmless keys and undo are allowed; contacts, the helper, model, effort, Google connectors and
+    /// switching off a confirmation are read back from the tool input (never from Claude's text) and confirmed; the
+    /// ElevenLabs key and switching off confirmations for sending, posting, deleting, paying or buying are refused with
+    /// the reason to tell him.
+    /// </summary>
     static Decision CheckChangeSetting(JsonObject input)
     {
-        const string DeniedReason = "Оваа поставка не може да се менува со глас од безбедносни причини.";
+        const string DeniedReason = "Оваа поставка не може да се менува со глас. Кажи му го тоа кратко.";
         var action = Str(input, "action").Trim().ToLowerInvariant();
         var key = Str(input, "key").Trim();
         var value = ScalarStr(input, "value").Trim();
@@ -394,17 +574,31 @@ sealed class PermissionGate
         {
             case "undo":
             case "reset_voice":
+            case "get":
                 return Decision.Allowed;
 
             case "set":
+                if (SettingsController.IsSecretKey(key))
+                    return Decision.Denied($"Одбиено. Кажи му точно ова: «{SettingsController.ElevenLabsRefusal}»");
                 if (SafeSettingKeys.Contains(key)) return Decision.Allowed;
+                if (key.Equals("stopAsking", StringComparison.OrdinalIgnoreCase))
+                {
+                    var category = ResolveOptOutCategory(value);
+                    if (category == null)
+                        return Decision.Denied($"Одбиено. Кажи му: «{(IsNeverOptOut(value) ? NeverOptOutLine : OptOutChoicesLine)}»");
+                    return Decision.Asking($"Повеќе нема да ве прашувам пред: {OptOutCategories[category]}.");
+                }
                 if (RiskySettingLabels.TryGetValue(key, out var label))
                 {
-                    var spoken = key.Equals("helperPhone", StringComparison.OrdinalIgnoreCase)
-                        ? Helper.SpokenPhone(value)
-                        : value;
+                    var spoken = key.ToLowerInvariant() switch
+                    {
+                        "helperphone" => Helper.SpokenPhone(value),
+                        "googleconnectors" => value.ToLowerInvariant() is "true" or "on" or "да" or "вклучи" or "вклучено" ? "вклучени" : "исклучени",
+                        _ => value,
+                    };
+                    var restart = key.ToLowerInvariant() is "model" or "effort" or "googleconnectors" ? " Разговорот ќе почне одново." : "";
                     return spoken.Length > 0
-                        ? Decision.Asking($"Ќе ја сменам поставката {label} во „{spoken}“.")
+                        ? Decision.Asking($"Ќе ја сменам поставката {label} во „{spoken}“.{restart}")
                         : Decision.Asking($"Ќе ја испразнам поставката {label}.");
                 }
                 return Decision.Denied(DeniedReason);
@@ -425,11 +619,11 @@ sealed class PermissionGate
                 var parts = new List<string>
                 {
                     action == "update_contact"
-                        ? $"Ќе го ажурирам контактот „{(name.Length > 0 ? name : "непознат")}“."
-                        : $"Ќе го зачувам контактот „{(name.Length > 0 ? name : "непознат")}“.",
+                        ? $"Ќе го променам контактот „{(name.Length > 0 ? name : "непознат")}“."
+                        : $"Ќе го запишам контактот „{(name.Length > 0 ? name : "непознат")}“.",
                 };
                 if (nicknames.Count > 0) parts.Add($"Прекари: {string.Join(", ", nicknames)}.");
-                if (emails.Count > 0) parts.Add($"Е-пошта: {string.Join(", ", emails.Select(e => SpokenValue("е-пошта", e)))}.");
+                if (emails.Count > 0) parts.Add($"Е-пошта: {string.Join("; и ", emails.Select(SpellEmail))}.");
                 if (phones.Count > 0) parts.Add($"Телефон: {string.Join(" и ", phones.Select(Helper.SpokenPhone))}.");
                 if (note.Length > 0) parts.Add($"Забелешка: {note}.");
                 return Decision.Asking(string.Join(" ", parts));
@@ -442,12 +636,27 @@ sealed class PermissionGate
                 if (name.Length == 0) name = Str(input, "name").Trim();
                 if (name.Length == 0) name = key;
                 if (name.Length == 0) name = value;
-                return Decision.Asking($"Ќе го избришам контактот „{(name.Length > 0 ? name : "непознат")}“.");
+                return Decision.Asking($"Ќе го избришам контактот „{(name.Length > 0 ? name : "непознат")}“ од вашите контакти.");
             }
 
             default:
                 return Decision.Denied(DeniedReason);
         }
+    }
+
+    /// <summary>
+    /// An email address for the read-back: the part before @ letter by letter (NVDA reads single letters as letters),
+    /// then «ет» and the domain with «точка»: "jovan.test@example.com" → "j o v a n точка t e s t, ет, example точка com".
+    /// </summary>
+    public static string SpellEmail(string email)
+    {
+        email = email.Trim();
+        int at = email.IndexOf('@');
+        if (at <= 0) return email;
+        static string Sym(char c) => c switch { '.' => "точка", '-' => "цртичка", '_' => "долна цртичка", '+' => "плус", _ => c.ToString() };
+        var local = string.Join(" ", email[..at].Select(Sym));
+        var domain = email[(at + 1)..].Replace(".", " точка ").Replace("-", " цртичка ");
+        return Regex.Replace($"{local}, ет, {domain}", @"\s+", " ").Trim();
     }
 
     // ---------------------------------------------------------------- Google connectors
@@ -458,9 +667,39 @@ sealed class PermissionGate
         var words = Regex.Split(action, @"[_\-\s]+|(?<=[a-z])(?=[A-Z])").Select(w => w.ToLowerInvariant()).ToList();
 
         if (words.Contains("draft") && !words.Any(w => w is "send" or "delete" or "trash" or "remove")) return Decision.Allowed; // a draft sends nothing, deleting one still asks
-        if (words.Any(ToolRules.ConnectorWriteWords.Contains)) return Decision.Asking(DescribeConnectorCall(service, words, input));
+        if (words.Any(ToolRules.ConnectorWriteWords.Contains))
+        {
+            if (OptOutCovers(service, words, input) is { } category && OptedOut(category))
+            {
+                Logger.Info($"{toolName}: allowed without asking (he switched off the confirmation for {category})");
+                return Decision.Allowed;
+            }
+            return Decision.Asking(DescribeConnectorCall(service, words, input));
+        }
         if (words.Any(ToolRules.ConnectorReadWords.Contains)) return Decision.Allowed;
         return Decision.Asking(DescribeConnectorCall(service, words, input)); // unknown: ask rather than guess
+    }
+
+    /// <summary>
+    /// The opt-out category a connector call falls under, or null when it sends, deletes, shares or invites anyone
+    /// (those are always confirmed). Calendar: create / update / respond, without attendees. Gmail: labels, archive,
+    /// mark read. Drive: create, rename, move, copy.
+    /// </summary>
+    static string? OptOutCovers(string service, List<string> words, JsonObject input)
+    {
+        bool Any(params string[] w) => w.Any(words.Contains);
+        if (Any("send", "reply", "forward", "delete", "trash", "share", "spam", "upload", "permission", "permissions", "cancel")) return null;
+        if (service.Contains("Calendar"))
+        {
+            if (Any("remove")) return null;
+            bool guests = input.Any(p => p.Key.ToLowerInvariant() is "attendees" or "guests" && p.Value is JsonArray { Count: > 0 });
+            return !guests && Any("create", "insert", "update", "modify", "edit", "patch", "respond", "rsvp", "add") ? "calendar" : null;
+        }
+        if (service.Contains("Gmail"))
+            return Any("label", "labels", "unlabel", "archive", "mark", "read", "unread", "star", "unstar", "untrash") ? "gmail_organize" : null;
+        if (service.Contains("Drive"))
+            return !Any("update", "modify", "edit", "patch", "remove") && Any("create", "insert", "rename", "move", "copy") ? "drive_organize" : null;
+        return null;
     }
 
     /// <summary>"mcp__claude_ai_Google_Calendar__create_event" → ("Google Calendar", "create_event").</summary>

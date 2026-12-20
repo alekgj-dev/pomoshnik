@@ -166,6 +166,8 @@ sealed class BrowserHost
             $"--remote-debugging-port={Port}",
             "--no-first-run",
             "--no-default-browser-check",
+            // No "restore pages?" bubble after the browser was stopped (the app stops a stuck one; NVDA would read it).
+            "--hide-crash-restore-bubble",
             // Background mode: the agent works in this window while he uses another program, so it must keep
             // rendering, running timers and playing media when it is covered or not focused (the reader takes
             // element screenshots; YouTube must not pause), and autoplay must not need a click.
@@ -371,6 +373,14 @@ sealed class BrowserHost
             if (!foreground) WindowFocus.RestoreIfAgentChromeTook(previous, BrowserProcessId());
         }
     }
+
+    /// <summary>Closes one tab (CDP Target.closeTarget). Used by test hooks to clean up what they opened.</summary>
+    public bool CloseTab(Tab tab) =>
+        BrowserCallAsync("Target.closeTarget", new JsonObject { ["targetId"] = tab.Id }, TimeSpan.FromSeconds(5)).GetAwaiter().GetResult() != null;
+
+    /// <summary>Closes the whole browser (CDP Browser.close). Used by test hooks that started it.</summary>
+    public void CloseBrowser() =>
+        BrowserCallAsync("Browser.close", new JsonObject(), TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
 
     /// <summary>
     /// Makes a tab the active one in its Chrome window (CDP /json/activate) so it renders and loads (the reader

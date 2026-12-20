@@ -254,6 +254,19 @@ static class Documents
 
     static string ExtractDocx(string path, int maxChars = int.MaxValue)
     {
+        // A file that was just written (create_document) is often held a moment by Windows Search or the antivirus.
+        for (int attempt = 1; ; attempt++)
+        {
+            try { return ExtractDocxOnce(path, maxChars); }
+            catch (IOException ex) when (attempt < 4 && ex.Message.Contains("being used by another process", StringComparison.OrdinalIgnoreCase))
+            {
+                Thread.Sleep(400);
+            }
+        }
+    }
+
+    static string ExtractDocxOnce(string path, int maxChars)
+    {
         using var doc = WordprocessingDocument.Open(path, false);
         var main = doc.MainDocumentPart;
         if (main == null) return "";

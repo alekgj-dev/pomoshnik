@@ -69,11 +69,21 @@ static class ToolRules
         new("mcp__desktop__Click", Kind.Check),
         new("mcp__desktop__MultiEdit", Kind.Check),
         new("mcp__desktop__MultiSelect", Kind.Check),
+        new("mcp__desktop__FileSystem", Kind.Check),  // only in his folders; replacing asked, delete refused (PermissionGate.CheckFileSystem)
 
         // Claude Code's own web tools, for information and research without Chrome. WebFetch is checked:
         // a URL that seems to carry data out (prompt injection) is denied, see PermissionGate.CheckWebFetch.
         new("WebSearch", Kind.Allow),
         new("WebFetch", Kind.Check),
+
+        // Claude Code's own file tools, only inside his folders (DocumentScope: never AppData, hidden, system or program
+        // folders), see PermissionGate.CheckFiles: reading and searching are free, a NEW file is free, changing or
+        // replacing one of his files is read back and confirmed, programs and scripts are never written.
+        new("Read", Kind.Check),
+        new("Glob", Kind.Check),
+        new("Grep", Kind.Check),
+        new("Write", Kind.Check),
+        new("Edit", Kind.Check),
 
         // The app's own server (McpHttpServer + AppTools): read-only tools, the reader and the focus handoff.
         new("mcp__pomoshnik__find_contact", Kind.Allow),
@@ -91,13 +101,16 @@ static class ToolRules
         new("mcp__pomoshnik__facebook_post_like", Kind.Allow),       // reversible, he asked for it
         new("mcp__pomoshnik__facebook_post_comment", Kind.Confirm),  // posts in his name: the app reads it back
         new("mcp__pomoshnik__weather", Kind.Allow),                  // Open-Meteo forecast, read-only
-        new("mcp__pomoshnik__open_app", Kind.Allow),
+        new("mcp__pomoshnik__open_program", Kind.Allow),       // FastCommands resolver: shells and uninstallers are never started
         new("mcp__pomoshnik__list_windows", Kind.Allow),
         new("mcp__pomoshnik__focus_window", Kind.Allow),
         new("mcp__pomoshnik__read_queue_start", Kind.Allow),
         new("mcp__pomoshnik__read_queue_stop", Kind.Allow),
         new("mcp__pomoshnik__get_status", Kind.Allow),
         new("mcp__pomoshnik__change_setting", Kind.Check),
+        new("mcp__pomoshnik__create_document", Kind.Allow),     // a NEW file in his folders, never overwrites
+        new("mcp__pomoshnik__append_to_document", Kind.Allow),  // adds at the end of his document, removes nothing
+        new("mcp__pomoshnik__delete_to_recycle_bin", Kind.Check), // read back and confirmed, to the Recycle Bin only
 
         // claude.ai Google connectors (Gmail, Google Calendar, Google Drive). Every other connector is denied.
         new("mcp__claude_ai_Gmail__*", Kind.Connector),
@@ -239,13 +252,19 @@ static class ToolRules
         new("mcp__pomoshnik__find_documents", "Ги барам документите."),
         new("mcp__pomoshnik__list_documents", "Ги барам документите."),
         new("mcp__pomoshnik__read_document", "Го отворам документот."),
+        new("mcp__pomoshnik__create_document", "Го пишувам документот."),
+        new("mcp__pomoshnik__append_to_document", "Го дополнувам документот."),
+        new("Write", "Го пишувам документот."),
+        new("Edit", "Го менувам документот."),
+        new("Grep", "Ги барам датотеките."),
+        new("Glob", "Ги барам датотеките."),
         new("mcp__claude_ai_Gmail__*", "Ги проверувам пораките."),
         new("mcp__claude_ai_Google_Calendar__*", "Го проверувам календарот."),
         new("mcp__claude_ai_Google_Drive__*", "Ги барам датотеките."),
         new("mcp__browser__browser_navigate", "Ја отворам страницата."),
         new("mcp__browser__browser_tabs", "Ја отворам страницата.", RequiresInput: "url"),
         new("mcp__desktop__App", "Ја отворам програмата."),
-        new("mcp__pomoshnik__open_app", "Ја отворам програмата."),
+        new("mcp__pomoshnik__open_program", "Ја отворам програмата."),
         // Fast tools, or tools whose result the app or Claude announces at once: nothing.
         new("mcp__pomoshnik__find_contact", null),
         new("mcp__pomoshnik__about_user", null),
@@ -275,6 +294,95 @@ static class ToolRules
             if (!nameMatches) continue;
             if (row.RequiresInput != null && input?[row.RequiresInput] is null) continue;
             return row.Phrase;
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------------------------------------ progress steps
+
+    /// <summary>
+    /// One progress row (see Progress.cs and ARCHITECTURE.md "Progress"). Tool: a name, * matches any part.
+    /// Kind: steps of the same kind are one activity (normal mode speaks only when the kind changes).
+    /// Phrase: the step as said in detailed mode, in «Сега …» of the status answer; placeholders {query} (first 6 words
+    /// of the search), {domain} (the site of input.url), {element} (input.element, the field or button NAME, never the
+    /// typed text), {key}, {name}, {site} (the last site opened in this turn); a part in [ ] is left out when its
+    /// placeholder is empty; a phrase with an empty placeholder outside [ ] falls back to Fallback.
+    /// Normal: the shorter form used in normal mode and in «Сè уште …» (default: Phrase); "" = detailed mode only.
+    /// DoneOne / DoneMany: the past form for «Досега …» in the status answer ({n} = the count; Feminine for две/два).
+    /// A tool that matches no row says nothing and is not counted. Edit freely.
+    /// </summary>
+    public sealed record ProgressStep(string Tool, string Kind, string Phrase, string? Fallback = null, string? Normal = null,
+        string? DoneOne = null, string? DoneMany = null, bool Feminine = false, string? RequiresInput = null);
+
+    public static readonly ProgressStep[] ProgressSteps =
+    {
+        new("WebSearch", "search", "Барам на интернет[: „{query}“].", DoneOne: "пребарав еднаш", DoneMany: "пребарав {n} пати"),
+        new("WebFetch", "fetch", "Читам страница[ од {domain}].", DoneOne: "прочитав една страница", DoneMany: "прочитав {n} страници", Feminine: true),
+        new("mcp__browser__browser_navigate", "open", "Ја отворам {domain}.", Fallback: "Ја отворам страницата.",
+            DoneOne: "отворив една страница", DoneMany: "отворив {n} страници", Feminine: true),
+        new("mcp__browser__browser_tabs", "open", "Ја отворам {domain}.", Fallback: "Ја отворам страницата.",
+            DoneOne: "отворив една страница", DoneMany: "отворив {n} страници", Feminine: true, RequiresInput: "url"),
+        new("mcp__browser__browser_navigate_back", "open", "Се враќам на претходната страница."),
+        new("mcp__browser__browser_snapshot", "read", "Ја читам страницата[ на {site}]."),
+        new("mcp__browser__browser_take_screenshot", "read", "Ја читам страницата[ на {site}]."),
+        new("mcp__browser__browser_click", "click", "Кликнувам на „{element}“.", Fallback: "Кликнувам на страницата.",
+            Normal: "Кликнувам низ страницата.", DoneOne: "кликнав еднаш", DoneMany: "кликнав {n} пати"),
+        new("mcp__browser__browser_select_option", "click", "Избирам во „{element}“.", Fallback: "Избирам од листа.",
+            Normal: "Кликнувам низ страницата."),
+        new("mcp__browser__browser_press_key", "click", "Притискам {key}.", Fallback: "Притискам копче.", Normal: "Кликнувам низ страницата."),
+        new("mcp__browser__browser_type", "type", "Пишувам во полето „{element}“.", Fallback: "Пишувам во едно поле.",
+            DoneOne: "пополнив едно поле", DoneMany: "пополнив {n} полиња"),
+        new("mcp__browser__browser_fill_form", "type", "Пополнувам формулар.", DoneOne: "пополнив еден формулар", DoneMany: "пополнив {n} формулари"),
+        new("mcp__browser__browser_wait_for", "wait", "Чекам страницата да се вчита.", Normal: ""),
+        new("mcp__desktop__Snapshot", "screen", "Го читам екранот."),
+        new("mcp__desktop__Screenshot", "screen", "Го читам екранот."),
+        new("mcp__desktop__Scrape", "fetch", "Читам страница[ од {domain}].", DoneOne: "прочитав една страница", DoneMany: "прочитав {n} страници", Feminine: true),
+        new("mcp__desktop__Click", "desktop", "Кликнувам во програмата."),
+        new("mcp__desktop__Type", "desktop", "Пишувам во програмата."),
+        new("mcp__desktop__Shortcut", "desktop", "Притискам кратенка.", Normal: ""),
+        new("mcp__desktop__App", "app", "Ја отворам програмата[ {name}].", DoneOne: "отворив една програма", DoneMany: "отворив {n} програми", Feminine: true),
+        new("mcp__pomoshnik__open_program", "app", "Ја отворам програмата.", DoneOne: "отворив една програма", DoneMany: "отворив {n} програми", Feminine: true),
+        new("mcp__claude_ai_Gmail__*search*", "mail_search", "Ги барам пораките.", DoneOne: "ги пребарав пораките еднаш", DoneMany: "ги пребарав пораките {n} пати"),
+        new("mcp__claude_ai_Gmail__*list*", "mail_search", "Ги барам пораките.", DoneOne: "ги пребарав пораките еднаш", DoneMany: "ги пребарав пораките {n} пати"),
+        new("mcp__claude_ai_Gmail__get_message", "mail_read", "Ја читам пораката.", DoneOne: "прочитав една порака", DoneMany: "прочитав {n} пораки", Feminine: true),
+        new("mcp__claude_ai_Gmail__get_thread", "mail_read", "Ја читам пораката.", DoneOne: "прочитав една порака", DoneMany: "прочитав {n} пораки", Feminine: true),
+        new("mcp__claude_ai_Gmail__*", "mail", "Работам во Gmail."),
+        new("mcp__claude_ai_Google_Calendar__*", "calendar", "Го проверувам календарот."),
+        new("mcp__claude_ai_Google_Drive__*", "drive", "Ги барам датотеките."),
+        new("mcp__pomoshnik__find_documents", "docs_find", "Ги барам документите[ во {folder}][ за „{query}“].", Normal: "Ги барам документите[ во {folder}].", DoneOne: "ги пребарав документите еднаш", DoneMany: "ги пребарав документите {n} пати"),
+        new("mcp__pomoshnik__list_documents", "docs_find", "Ги барам документите[ во {folder}].", DoneOne: "ги пребарав документите еднаш", DoneMany: "ги пребарав документите {n} пати"),
+        new("mcp__pomoshnik__read_document", "doc_read", "Го читам документот.", DoneOne: "прочитав еден документ", DoneMany: "прочитав {n} документи"),
+        new("mcp__pomoshnik__create_document", "doc_write", "Го пишувам документот[ „{name}“].", DoneOne: "напишав еден документ", DoneMany: "напишав {n} документи"),
+        new("mcp__pomoshnik__append_to_document", "doc_write", "Го дополнувам документот.", DoneOne: "дополнив еден документ", DoneMany: "дополнив {n} документи"),
+        new("mcp__desktop__FileSystem", "files_move", "Ги преместувам датотеките.", RequiresInput: "destination",
+            DoneOne: "преместив или копирав една датотека", DoneMany: "преместив или копирав {n} датотеки"),
+        new("mcp__desktop__FileSystem", "files_find", "Ги барам датотеките."),
+        new("mcp__pomoshnik__delete_to_recycle_bin", "files_delete", "Ги фрлам во корпата.", DoneOne: "фрлив една ставка во корпата", DoneMany: "фрлив {n} пати во корпата"),
+        new("Write", "doc_write", "Ја зачувувам датотеката.", DoneOne: "зачував една датотека", DoneMany: "зачував {n} датотеки", Feminine: true),
+        new("Edit", "doc_write", "Ја менувам датотеката.", DoneOne: "изменив една датотека", DoneMany: "изменив {n} датотеки", Feminine: true),
+        new("Read", "doc_read", "Ја читам датотеката.", DoneOne: "прочитав една датотека", DoneMany: "прочитав {n} датотеки", Feminine: true),
+        new("Grep", "files_find", "Барам во датотеките.", DoneOne: "пребарав датотеки еднаш", DoneMany: "пребарав датотеки {n} пати"),
+        new("Glob", "files_find", "Ги барам датотеките.", DoneOne: "пребарав датотеки еднаш", DoneMany: "пребарав датотеки {n} пати"),
+        new("mcp__pomoshnik__youtube_play", "music", "Ја барам песната."),
+        new("mcp__pomoshnik__weather", "weather", "Ја проверувам временската прогноза."),
+        new("mcp__pomoshnik__facebook_reader_start", "facebook", "Го отворам Фејсбук."),
+    };
+
+    /// <summary>Glob match: * matches any run of characters (also in the middle: «mcp__claude_ai_Gmail__*search*»).</summary>
+    public static bool ToolMatches(string pattern, string toolName)
+    {
+        if (!pattern.Contains('*')) return pattern == toolName;
+        var regex = "^" + string.Join(".*", pattern.Split('*').Select(Regex.Escape)) + "$";
+        return Regex.IsMatch(toolName, regex, RegexOptions.CultureInvariant);
+    }
+
+    public static ProgressStep? ProgressStepFor(string toolName, System.Text.Json.Nodes.JsonObject? input)
+    {
+        foreach (var row in ProgressSteps)
+        {
+            if (!ToolMatches(row.Tool, toolName)) continue;
+            if (row.RequiresInput != null && input?[row.RequiresInput] is null) continue;
+            return row;
         }
         return null;
     }

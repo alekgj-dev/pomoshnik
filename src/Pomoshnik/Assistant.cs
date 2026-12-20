@@ -29,12 +29,16 @@ sealed class Assistant : IDisposable
     public const string CrashedLine = "Помошникот запре неочекувано. Го вклучувам повторно.";
     public const string NothingToRepeatLine = "Сè уште немам ништо кажано.";
     public const string NoAnswerLine = "Немаше одговор, па не го направив тоа.";
+    public const string NothingRunningLine = "Ништо не работам моментално.";
+    public const string WaitingForAnswerLine = "Чекам ваш одговор.";
+    /// <summary>In the context line while acknowledgeTasks is on (system-prompt.md "What the app adds").</summary>
+    public const string AcknowledgeMarker = "Потврди ја задачата.";
 
     /// <summary>Reason passed to Claude when the user does not confirm.</summary>
     public const string UserDeclinedReason = "Корисникот одби.";
 
     static readonly TimeSpan PulseAfter = TimeSpan.FromSeconds(5);
-    static readonly TimeSpan StillWorkingAfter = TimeSpan.FromSeconds(30);
+
     static readonly TimeSpan ConfirmTimeout = TimeSpan.FromSeconds(60);
     static readonly CultureInfo Macedonian = CultureInfo.GetCultureInfo("mk-MK");
 
@@ -64,6 +68,8 @@ sealed class Assistant : IDisposable
     readonly Speech _speech;
     readonly BrowserHost _browser;
     readonly YouTubePlayer _youtube;
+    readonly List<string> _recap = new();     // the last few exchanges, carried into a new Claude session after a silent restart
+    bool _recapPending;                       // the next turn starts a new session: send _recap with it
     readonly List<string> _fastNotes = new(); // «[Претходно: …]» lines for the next Claude turn (fast commands)
     readonly ClaudeSession _session;
     readonly PermissionGate _gate;
@@ -90,6 +96,9 @@ sealed class Assistant : IDisposable
     bool _silentRestarting;         // a silent idle/MCP restart is already in progress
     long _sendGeneration;           // incremented on each SendToClaude / Interrupt / StartNewConversation
     (DateTime At, Task<string> Task)? _prefetchedContext;
+    string? _restartAfterTurn;      // a voice change of model / effort / googleConnectors: restart Claude after this turn
+    readonly ProgressTracker _progress = new(); // live progress of the running turn (Progress.cs; guarded by _lock)
+    bool _tookOver;                 // he pressed a key during this turn (NVDA bridge): no automatic progress lines
 
     /// <summary>Raised after every finished turn (also failed ones), unless a newer turn is already running.</summary>
     public event Action? TurnEnded;
@@ -113,6 +122,7 @@ sealed class Assistant : IDisposable
         _speech = speech;
         _browser = browser;
         _youtube = new YouTubePlayer(browser);
+        _youtube.StartAdGuard(_speech.Say); // no YouTube ad is heard: see YouTubePlayer / youtube.js guard()
         Reader = new FacebookReader(speech, browser);
         Reader.ActiveChanged += active =>
         {
@@ -124,6 +134,9 @@ sealed class Assistant : IDisposable
             if (active && _session?.IsBusy == true) lock (_lock) _quietRestOfTurn = true;
         };
         SettingsController = new SettingsController(settings, speech, FormatRateLimitStatus);
+        // model / effort / googleConnectors are command-line options of the Claude process: restart it once this turn
+        // (which confirmed the change) is over, so the next request uses the new value. Chrome and tabs stay.
+        SettingsController.RestartNeeded += field => { lock (_lock) _restartAfterTurn = field; };
         _gate = new PermissionGate(browser, Reader);
 
         // The in-app MCP server (tools that need BrowserHost, the readers, settings and his files), on 127.0.0.1.
@@ -144,6 +157,7 @@ sealed class Assistant : IDisposable
         _session.Crashed += OnCrashed;
         _session.GmailConnectorMissing += OnGmailConnectorMissing;
         _session.McpUnhealthy += () => { lock (_lock) _mcpRestartDue = true; };
+        _speech.UserTookOver += () => { lock (_lock) if (_progress.Active) _tookOver = true; };
         _timer = new System.Threading.Timer(_ => OnTimer(), null, 1000, 1000);
         // Build the fast command tables and read the Start Menu now, so his first command does not pay for it (~150 ms).
         if (settings.FastCommands)
@@ -195,6 +209,7 @@ sealed class Assistant : IDisposable
     public void HandleUtterance(string text, UtteranceTiming? timing = null)
     {
         Logger.Transcript("USER", text);
+        AddRecap("Корисникот: " + text);
         // NVDA bridge: from here until the reply has been spoken, NVDA's own speech (new windows, focus changes the
         // agent causes) is held back so it cannot talk over the reply. Ends in Speech (EndTurn, his key, safety rules).
         _speech.BeginTurn();
@@ -224,9 +239,35 @@ sealed class Assistant : IDisposable
             try { fast = FastCommands.Parse(text); }
             catch (Exception ex) { Logger.Error("Fast command parse failed", ex); }
         }
+        if (fast?.Ambiguous == true)
+        {
+            // «Нормално.» right after the assistant asked something is an answer, not the progressDetail command.
+            string lastLine;
+            lock (_lock) lastLine = _turnText.LastOrDefault() ?? _lastAnswer;
+            if (lastLine.TrimEnd().EndsWith('?')) fast = null;
+        }
         if (fast?.Intent == FastCommands.Intent.Silence)
         {
             Silence(text, timing);
+            return;
+        }
+
+        // «Докаде си?» / «што правиш» as the whole utterance: the app answers from what it has seen, nothing is interrupted.
+        var status = FastCommands.ParseStatusQuestion(text);
+        if (_session.IsBusy && status != FastCommands.StatusQuestion.None)
+        {
+            AnswerStatus();
+            return;
+        }
+        if (!IsWorking && status == FastCommands.StatusQuestion.AlsoIdle && _settings.FastCommands && !Reader.IsActive && !Reading.IsActive)
+        {
+            var metrics = FastMetrics(timing);
+            _speech.Release(speakHeld: true);
+            Logger.Transcript("STATUS", NothingRunningLine);
+            _speech.Say(NothingRunningLine);
+            metrics.FirstSpeech = DateTime.Now;
+            LogFast(metrics, "status_idle");
+            RaiseTurnEnded();
             return;
         }
 
@@ -236,6 +277,13 @@ sealed class Assistant : IDisposable
             if (Utterances.IsStop(text))
             {
                 Interrupt(sayStopped: true);
+                return;
+            }
+            if (FastCommands.IsProgressAction(fast))
+            {
+                // «помалку детали» during a task changes how much is said about THIS task too: do not interrupt it.
+                _speech.Release(speakHeld: true);
+                RunFast(fast!, text, timing, "");
                 return;
             }
             string lastSaid;
@@ -280,6 +328,8 @@ sealed class Assistant : IDisposable
             _handoffThisTurn = false;
             _spokeThisTurn = false;
             _narrated = false;
+            _tookOver = false;
+            _progress.Start(now);
             _foregroundAtTurnStart = WindowFocus.Foreground();
             _metrics = new TurnMetrics
             {
@@ -323,6 +373,10 @@ sealed class Assistant : IDisposable
                 {
                     if (gen != _sendGeneration) return false;
                     // What the app did by itself since the last Claude turn, so follow-ups («затвори го») work.
+                    if (_recapPending && _recap.Count > 1)
+                        context += "\n[Разговорот продолжува во нова сесија. Претходно (скратено): " +
+                                   string.Join(" / ", _recap.Take(_recap.Count - 1)) + "]";
+                    _recapPending = false;
                     foreach (var fastNote in _fastNotes) context += "\n" + fastNote;
                     _fastNotes.Clear();
                 }
@@ -486,7 +540,7 @@ sealed class Assistant : IDisposable
     public void Interrupt(bool sayStopped)
     {
         PendingConfirmation? pending;
-        lock (_lock) { _sendGeneration++; pending = _pending; _pending = null; }
+        lock (_lock) { _sendGeneration++; pending = _pending; _pending = null; _progress.Stop(); }
         pending?.Request.Deny(UserDeclinedReason);
 
         if (_session.IsBusy)
@@ -547,15 +601,18 @@ sealed class Assistant : IDisposable
     /// <summary>
     /// Fetches open Chrome tabs and playing audio state over CDP (without starting Chrome).
     /// </summary>
-    string FetchContextParts()
+    string FetchContextParts() => FetchTabContext(_browser);
+
+    /// <summary>«Отворени јазичиња: YouTube – … (се пушта звук), Gmail» from the app's Chrome over CDP (static for --test-context).</summary>
+    public static string FetchTabContext(BrowserHost browser)
     {
         try
         {
-            var tabs = _browser.ListTabs();
+            var tabs = browser.ListTabs();
             if (tabs.Count == 0) return "Нема отворени јазичиња.";
 
             var shown = tabs.Take(8).ToList();
-            var playing = shown.Select(t => _browser.IsPlayingAudioAsync(t)).ToArray();
+            var playing = shown.Select(t => browser.IsPlayingAudioAsync(t)).ToArray();
             Task.WaitAll(playing, TimeSpan.FromSeconds(1.5));
             var names = shown.Select((t, i) =>
             {
@@ -588,7 +645,9 @@ sealed class Assistant : IDisposable
         }
         var tabsPart = prefetched != null ? await prefetched.ConfigureAwait(false) : FetchContextParts();
         var now = DateTime.Now.ToString("dddd, d MMMM yyyy, HH:mm", Macedonian);
-        return $"[Сега: {now}. {tabsPart}]";
+        // acknowledgeTasks: system-prompt.md tells Claude to start a longer task with one sentence of what it will do.
+        var ack = _settings.AcknowledgeTasks ? (tabsPart.EndsWith('.') ? " " : ". ") + AcknowledgeMarker : "";
+        return $"[Сега: {now}. {tabsPart}{ack}]";
     }
 
     // ---------------------------------------------------------------- confirmation of risky actions
@@ -598,7 +657,8 @@ sealed class Assistant : IDisposable
         try
         {
             // A tool the table always allows: narrate before anything slow (a Chrome restart) happens.
-            if (ToolRules.Find(request.ToolName)?.Kind == ToolRules.Kind.Allow) Narrate(request);
+            bool narrated = false;
+            if (ToolRules.Find(request.ToolName)?.Kind == ToolRules.Kind.Allow) narrated = Narrate(request);
             if (request.ToolName.StartsWith("mcp__browser__", StringComparison.Ordinal))
             {
                 try
@@ -620,9 +680,10 @@ sealed class Assistant : IDisposable
             switch (decision.Verdict)
             {
                 case PermissionGate.Verdict.Allow:
-                    Narrate(request); // never for Ask (the confirmation speaks) or Deny
+                    narrated |= Narrate(request); // never for Ask (the confirmation speaks) or Deny
                     BeforeDesktopApp(request);
                     request.Allow();
+                    ProgressStep(request, narrated);
                     break;
                 case PermissionGate.Verdict.Deny:
                     request.Deny(decision.Reason);
@@ -659,6 +720,16 @@ sealed class Assistant : IDisposable
         ConfirmationRequested?.Invoke();
     }
 
+    void AddRecap(string line) { lock (_lock) AddRecapLocked(line); }
+
+    void AddRecapLocked(string line)
+    {
+        _recap.Add(Shorten(line, 400));
+        while (_recap.Count > 8) _recap.RemoveAt(0);
+    }
+
+    public const string ConfirmUnclearLine = "Не ве разбрав добро. Кажете да или не.";
+
     /// <summary>The next utterance after a confirmation question goes to the app, not to Claude.</summary>
     bool TryAnswerConfirmation(string text)
     {
@@ -671,6 +742,18 @@ sealed class Assistant : IDisposable
         {
             Logger.Info("Confirmed by user");
             pending.Request.Allow();
+            ProgressStep(pending.Request, narrated: true); // counted for «докаде си»; the confirmation already said it
+            return true;
+        }
+        if (FastCommands.ParseStatusQuestion(text) != FastCommands.StatusQuestion.None)
+        {
+            // «Докаде си?» while the app waits for yes or no: it is waiting for him. Ask again; nothing is declined.
+            lock (_lock) _pending = pending with { Deadline = DateTime.Now + ConfirmTimeout };
+            Logger.Transcript("STATUS", WaitingForAnswerLine + " " + pending.Summary);
+            Earcons.Confirm();
+            _speech.Say(WaitingForAnswerLine + " " + pending.Summary);
+            _speech.Say(ConfirmQuestionLine);
+            AutoListenPrompted?.Invoke();
             return true;
         }
         if (Utterances.IsStop(text))
@@ -684,8 +767,19 @@ sealed class Assistant : IDisposable
             pending.Request.Deny(UserDeclinedReason);
             return false; // handled as «нов разговор» by the caller
         }
-        // A plain "no", or something else (maybe a correction): pass his words on so Claude can relay or adjust.
         var words = Utterances.Normalize(text);
+        // A garbled one- or two-letter answer («А», «Д»: a short «да» clipped by speech recognition) is not a "no":
+        // ask again instead of cancelling what he wanted.
+        if (words.Replace(" ", "").Length <= 2 && words is not ("не" or "no" or "ne"))
+        {
+            Logger.Info($"Unclear confirmation answer «{text}»: asking again");
+            lock (_lock) _pending = pending with { Deadline = DateTime.Now.AddSeconds(60) };
+            Earcons.Confirm();
+            _speech.Say(ConfirmUnclearLine);
+            AutoListenPrompted?.Invoke();
+            return true;
+        }
+        // A plain "no", or something else (maybe a correction): pass his words on so Claude can relay or adjust.
         pending.Request.Deny(words is "не" or "не не" or "немој" or "нема" ? UserDeclinedReason : $"{UserDeclinedReason} Тој рече: „{text}“");
         return true;
     }
@@ -729,14 +823,15 @@ sealed class Assistant : IDisposable
         }
     }
 
-    void Narrate(ClaudeSession.PermissionRequest request)
+    /// <summary>Says the turn's one narration phrase if this call gets it; true if it was said now.</summary>
+    bool Narrate(ClaudeSession.PermissionRequest request)
     {
         string? phrase;
         lock (_lock)
         {
-            if (_narrated || _spokeThisTurn || _quietRestOfTurn || _pending != null || _metrics == null || !_session.IsBusy) return;
+            if (_narrated || _spokeThisTurn || _quietRestOfTurn || _pending != null || _metrics == null || !_session.IsBusy) return false;
             phrase = ToolRules.NarrationFor(request.ToolName, request.Input);
-            if (phrase == null) return;
+            if (phrase == null) return false;
             _narrated = true;
             var now = DateTime.Now;
             _metrics.Narration = now;
@@ -744,6 +839,41 @@ sealed class Assistant : IDisposable
         }
         Logger.Transcript("NARRATION", $"{phrase} ({request.ToolName})");
         _speech.Say(phrase);
+        return true;
+    }
+
+    /// <summary>How much is said during this turn: the setting, or quiet once he took over with a key.</summary>
+    ProgressDetail ProgressLevel() => _tookOver ? ProgressDetail.Quiet : _settings.ProgressDetail;
+
+    /// <summary>
+    /// An allowed tool call: the progress tracker records the step (for «докаде си») and, by progressDetail, may say
+    /// it now. Never while he records, a confirmation waits, the reader reads, or anything is being said (then it waits
+    /// for OnTimer). Interrupted turns never get here (their permission requests are denied while discarding).
+    /// </summary>
+    void ProgressStep(ClaudeSession.PermissionRequest request, bool narrated)
+    {
+        bool speechFree = !_speech.IsHeld && !_speech.IsProbablySpeaking;
+        string? line;
+        lock (_lock)
+        {
+            bool canSpeak = speechFree && _pending == null && !_quietRestOfTurn && _metrics != null && _session.IsBusy;
+            line = _progress.OnStep(request.ToolName, request.Input, DateTime.Now, ProgressLevel(), canSpeak, narrated);
+            if (line != null) _lastSoundAt = DateTime.Now;
+        }
+        if (line == null) return;
+        Logger.Transcript("PROGRESS", $"{line} ({request.ToolName})");
+        _speech.Say(line);
+    }
+
+    /// <summary>«Докаде си?» while a turn runs: answered from the tracker; the turn goes on.</summary>
+    void AnswerStatus()
+    {
+        string answer;
+        lock (_lock) answer = _progress.Active ? _progress.StatusAnswer(DateTime.Now) : NothingRunningLine;
+        _speech.Release(speakHeld: true);
+        Logger.Transcript("STATUS", answer);
+        Logger.Info("status question answered; the turn continues");
+        _speech.Say(answer);
     }
 
     void OnPermissionCancelled(string requestId)
@@ -774,6 +904,7 @@ sealed class Assistant : IDisposable
         {
             if (_quietRestOfTurn) return;
             _spokeThisTurn = true;
+            _progress.OnText(DateTime.Now);
             if (_metrics != null && _metrics.FirstSpeech == null) _metrics.FirstSpeech = DateTime.Now;
         }
         _speech.Say(text);
@@ -841,9 +972,18 @@ sealed class Assistant : IDisposable
     {
         string lastText;
         bool warn;
+        string? restart;
+        lock (_lock) { restart = _restartAfterTurn; _restartAfterTurn = null; if (restart != null) _recapPending = true; }
+        if (restart != null)
+            Task.Run(() =>
+            {
+                try { Logger.Info($"Restarting Claude after the turn: {restart} changed by voice"); _session.Restart(); }
+                catch (Exception ex) { Logger.Error("Restart after a settings change failed", ex); }
+            });
         lock (_lock)
         {
             if (_turnText.Count > 0) _lastAnswer = string.Join(" ", _turnText);
+            if (_turnText.Count > 0) AddRecapLocked("Ти: " + string.Join(" ", _turnText));
             lastText = _turnText.LastOrDefault() ?? "";
             _pending = null;
             warn = _limitWarningDue && !result.Interrupted;
@@ -856,6 +996,7 @@ sealed class Assistant : IDisposable
             if (!_session.IsBusy) RaiseTurnEnded();
             return;
         }
+        lock (_lock) _progress.Stop();
         LogTiming(result.IsError ? "error" : "ok");
         KeepHisFocus();
         bool readerJustStarted;
@@ -944,6 +1085,7 @@ sealed class Assistant : IDisposable
         lock (_lock)
         {
             _pending = null;
+            _progress.Stop();
             _crashes.Add(DateTime.Now);
             _crashes.RemoveAll(t => DateTime.Now - t > TimeSpan.FromMinutes(2));
             tooMany = _crashes.Count > 3;
@@ -955,7 +1097,10 @@ sealed class Assistant : IDisposable
         if (!tooMany) Start();
     }
 
-    /// <summary>Every second: confirmation timeout, a soft pulse after 5 s of silence, «Сè уште работам.» every 30 s.</summary>
+    /// <summary>
+    /// Every second: confirmation timeout; while a turn runs and nothing is said, a waiting progress step or, after 20 s
+    /// of silence, «Сè уште …» (ProgressTracker, by progressDetail), else a soft pulse after 5 s of silence.
+    /// </summary>
     void OnTimer()
     {
         PendingConfirmation? expired = null;
@@ -995,6 +1140,7 @@ sealed class Assistant : IDisposable
                 }
                 if (restartReason != null)
                 {
+                    lock (_lock) _recapPending = true;
                     Logger.Info($"Silent session restart: {restartReason}");
                     Task.Run(() =>
                     {
@@ -1009,14 +1155,20 @@ sealed class Assistant : IDisposable
 
         if (IsAwaitingConfirmation || _speech.IsHeld || _speech.IsProbablySpeaking) return;
         var now = DateTime.Now;
-        bool sayStillWorking = false, pulse = false;
+        bool pulse = false;
+        string? line = null;
         lock (_lock)
         {
             var lastSpeech = _speech.LastSpokenAt > _turnStartedAt ? _speech.LastSpokenAt : _turnStartedAt;
-            if (now - lastSpeech >= StillWorkingAfter) { sayStillWorking = true; _lastSoundAt = now; }
+            if (!_quietRestOfTurn && _metrics != null) line = _progress.Tick(now, ProgressLevel(), lastSpeech);
+            if (line != null) _lastSoundAt = now;
             else if (now - (lastSpeech > _lastSoundAt ? lastSpeech : _lastSoundAt) >= PulseAfter) { pulse = true; _lastSoundAt = now; }
         }
-        if (sayStillWorking) _speech.Say(StillWorkingLine); // Say() restarts the 30 s clock
+        if (line != null)
+        {
+            Logger.Transcript("PROGRESS", line);
+            _speech.Say(line); // Say() restarts the 20 s clock
+        }
         else if (pulse) Earcons.Pulse();
     }
 

@@ -17,15 +17,14 @@ namespace Pomoshnik;
 sealed class ClaudeSession : IDisposable
 {
     /// <summary>
-    /// Tools removed on the command line, whatever the app decides: desktop (Windows-MCP 0.9.1) shell, file system,
-    /// registry and process killing (it could kill NVDA); browser_run_code_unsafe (arbitrary code in the Playwright
+    /// Tools removed on the command line, whatever the app decides: desktop (Windows-MCP 0.9.1) shell, registry and
+    /// process killing (it could kill NVDA); (FileSystem is allowed, only in his folders: PermissionGate.CheckFileSystem); browser_run_code_unsafe (arbitrary code in the Playwright
     /// Node process) and browser_evaluate (arbitrary JavaScript in his logged-in pages).
     /// browser_file_upload stays: Playwright MCP limits it to the workspace folder, and the app confirms it.
     /// </summary>
     public static readonly string[] DisallowedTools =
     {
         "mcp__desktop__PowerShell",
-        "mcp__desktop__FileSystem",
         "mcp__desktop__Registry",
         "mcp__desktop__Process",
         "mcp__browser__browser_run_code_unsafe",
@@ -148,7 +147,12 @@ sealed class ClaudeSession : IDisposable
     /// <summary>True when the idle session should be recycled to keep context small and MCP healthy.</summary>
     public bool ShouldAutoReset(int idleMinutes) =>
         IsRunning && !IsBusy && TurnCount > 0 &&
-        ((idleMinutes > 0 && DateTime.Now - LastActivityAt >= TimeSpan.FromMinutes(idleMinutes)) || LastInputTokens >= 80_000);
+        ((idleMinutes > 0 && DateTime.Now - LastActivityAt >= TimeSpan.FromMinutes(idleMinutes)) || LastContextTokens >= ContextResetTokens);
+
+    /// <summary>Context of one model request (the turn's input summed over its API calls, divided by their number).
+    /// The baseline (prompt + tools) is about 70k; only a long conversation reaches the reset size.</summary>
+    public long LastContextTokens { get; private set; }
+    const long ContextResetTokens = 160_000;
 
     bool IsDiscarding => Volatile.Read(ref _discardCount) > 0;
 
@@ -192,6 +196,7 @@ sealed class ClaudeSession : IDisposable
                     name.StartsWith("CLAUDE_CODE_", StringComparison.OrdinalIgnoreCase))
                     psi.Environment.Remove(name);
             }
+            if (_settings.ClaudeConfigDir.Length > 0) psi.Environment["CLAUDE_CONFIG_DIR"] = _settings.ClaudeConfigDir;
             // A silent Claude Code self-update could change the stream-json protocol under us; the installer
             // updates Claude Code deliberately instead.
             psi.Environment["DISABLE_AUTOUPDATER"] = "1";
@@ -210,6 +215,7 @@ sealed class ClaudeSession : IDisposable
             _consecutiveMcpErrors = 0;
             TurnCount = 0;
             LastInputTokens = 0;
+            LastContextTokens = 0;
             LastActivityAt = DateTime.Now;
             ResetStream();
             _startedAt = DateTime.Now;
@@ -237,9 +243,10 @@ sealed class ClaudeSession : IDisposable
             "--mcp-config", AppPaths.McpConfigFile,
             // Only our own servers and the Google connectors may load (see McpConfig.AllowlistSettings).
             "--settings", McpConfig.AllowlistSettings(serverNames, _settings.GoogleConnectors),
-            // Built-in tools: only the web tools, for research without Chrome (WebFetch URLs are checked by the
-            // app, see PermissionGate.CheckWebFetch). No Bash, file editing or ToolSearch.
-            "--tools", "WebSearch,WebFetch",
+            // Built-in tools: the web tools, for research without Chrome (WebFetch URLs are checked by the app, see
+            // PermissionGate.CheckWebFetch), and the file tools, only inside his folders (PermissionGate.CheckFiles).
+            // No Bash or ToolSearch: a page or an email must never be able to run a program.
+            "--tools", "WebSearch,WebFetch,Read,Glob,Grep,Write,Edit",
             // Stream text as it is written, so the first sentence is spoken before the whole block is done.
             "--include-partial-messages",
             "--disallowedTools",
@@ -359,6 +366,7 @@ sealed class ClaudeSession : IDisposable
             _consecutiveMcpErrors = 0;
             TurnCount = 0;
             LastInputTokens = 0;
+            LastContextTokens = 0;
         }
         Start();
         if (old != null) _ = Task.Run(() => StopProcess(old));
@@ -559,6 +567,8 @@ sealed class ClaudeSession : IDisposable
                 {
                     long totalInput = Long(u, "input_tokens") + Long(u, "cache_creation_input_tokens") + Long(u, "cache_read_input_tokens");
                     if (totalInput > 0) LastInputTokens = totalInput;
+                    int calls = root.TryGetProperty("num_turns", out var nt) && nt.ValueKind == JsonValueKind.Number ? Math.Max(1, nt.GetInt32()) : 1;
+                    if (totalInput > 0) LastContextTokens = totalInput / calls;
                 }
                 int? status = root.TryGetProperty("api_error_status", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetInt32() : null;
                 var result = new TurnResult(

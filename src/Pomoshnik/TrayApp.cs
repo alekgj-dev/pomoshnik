@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using Microsoft.Win32;
 
 namespace Pomoshnik;
@@ -31,6 +32,7 @@ sealed class TrayApp : ApplicationContext
     readonly System.Windows.Forms.Timer _tapTimer = new() { Interval = (int)DoubleTapWindow.TotalMilliseconds };
     readonly System.Windows.Forms.Timer _autoListenTimer = new() { Interval = (int)AutoListenDuration.TotalMilliseconds };
     readonly NotifyIcon _trayIcon;
+    readonly Icon? _appIcon;
     readonly AudioDucker _ducker;
 
     bool _keyDown;
@@ -89,18 +91,40 @@ sealed class TrayApp : ApplicationContext
             _speech.Say(autoListenItem.Checked ? "Автоматското слушање по прашање е вклучено." : "Автоматското слушање по прашање е исклучено.");
         };
         menu.Items.Add(autoListenItem);
+        // acknowledgeTasks and progressDetail go through SettingsController, as by voice (spoken back, undoable).
+        var ackItem = new ToolStripMenuItem("Кажувај што ќе правам на почетокот") { CheckOnClick = true, Checked = settings.AcknowledgeTasks };
+        ackItem.Click += (_, _) => ChangeSetting("acknowledgeTasks", ackItem.Checked ? "on" : "off");
+        menu.Items.Add(ackItem);
+        var detailMenu = new ToolStripMenuItem("Детали додека работам");
+        var detailItems = new[] { ("quiet", "Тивко"), ("normal", "Нормално"), ("detailed", "Детално") }
+            .Select(d => { var item = new ToolStripMenuItem(d.Item2) { Tag = d.Item1 }; item.Click += (_, _) => ChangeSetting("progressDetail", d.Item1); return item; })
+            .ToArray();
+        detailMenu.DropDownItems.AddRange(detailItems);
+        menu.Items.Add(detailMenu);
         menu.Opening += (_, _) =>
         {
             realtimeItem.Checked = _settings.SttRealtime;
             autoListenItem.Checked = _settings.AutoListenAfterQuestion;
+            ackItem.Checked = _settings.AcknowledgeTasks;
+            var level = _settings.ProgressDetail.ToString().ToLowerInvariant();
+            foreach (var item in detailItems) item.Checked = (string)item.Tag! == level;
         };
         menu.Items.Add("Излез", null, (_, _) => ExitThread());
+        _appIcon = LoadAppIcon();
         _trayIcon = new NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = _appIcon ?? SystemIcons.Application,
             Text = "Помошник",
             ContextMenuStrip = menu,
             Visible = true,
+        };
+        _trayIcon.MouseUp += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            // Open the exact same menu on left-click as right-click, using NotifyIcon's native taskbar anchoring/focus.
+            var showMenu = typeof(NotifyIcon).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (showMenu != null) showMenu.Invoke(_trayIcon, null);
+            else menu.Show(Cursor.Position);
         };
 
         _hook.Install();
@@ -470,10 +494,40 @@ sealed class TrayApp : ApplicationContext
         _stt = null;
     }
 
+    /// <summary>A tray-menu setting change, applied like a voice change (SettingsController) and spoken back.</summary>
+    void ChangeSetting(string key, string value) => Task.Run(async () =>
+    {
+        try
+        {
+            var (_, spoken, _) = await _assistant.SettingsController.ExecuteAsync("set", key, value);
+            Logger.Info($"{key} set to {value} from the tray menu");
+            _speech.Say(spoken);
+        }
+        catch (Exception ex) { Logger.Error($"Tray menu: {key} failed", ex); }
+    });
+
     static void OpenLogs()
     {
         Directory.CreateDirectory(AppPaths.LogsDir);
         Process.Start(new ProcessStartInfo("explorer.exe", AppPaths.LogsDir) { UseShellExecute = true });
+    }
+
+    /// <summary>Loads the embedded multi-resolution Pomoshnik icon (falls back to the executable's icon).</summary>
+    internal static Icon? LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(TrayApp).Assembly.GetManifestResourceStream("Pomoshnik.pomoshnik.ico");
+            if (stream != null) return new Icon(stream);
+        }
+        catch (Exception ex) { Logger.Warn($"Could not load embedded app icon: {ex.Message}"); }
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exe) && File.Exists(exe)) return Icon.ExtractAssociatedIcon(exe);
+        }
+        catch { }
+        return null;
     }
 
     protected override void ExitThreadCore()
@@ -490,6 +544,7 @@ sealed class TrayApp : ApplicationContext
         _ducker.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _appIcon?.Dispose();
         _assistant.Dispose();
         _speech.Dispose();
         base.ExitThreadCore();

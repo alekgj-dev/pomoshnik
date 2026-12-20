@@ -17,7 +17,7 @@
         "/c", "uvx", "windows-mcp==0.9.1", "serve",
         "--transport", "stdio",
         "--no-control",
-        "--exclude-tools", "PowerShell,FileSystem,Registry,Process,DisplayInventory,Notification,Move"
+        "--exclude-tools", "PowerShell,Registry,Process,DisplayInventory,Notification,Move"
       ],
       "env": { "ANONYMIZED_TELEMETRY": "false" }
     }

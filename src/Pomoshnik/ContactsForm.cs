@@ -57,6 +57,11 @@ sealed class ContactsForm : Form
         MinimumSize = new Size(700, 540);
         ClientSize = new Size(780, 580);
         ShowInTaskbar = true;
+        if (TrayApp.LoadAppIcon() is { } appIcon)
+        {
+            Icon = appIcon;
+            FormClosed += (_, _) => appIcon.Dispose();
+        }
 
         var root = new TableLayoutPanel
         {

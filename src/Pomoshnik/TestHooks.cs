@@ -99,6 +99,103 @@ static class TestHooks
         return 0;
     }
 
+    /// <summary>
+    /// --test-adguard [query] [seconds]: the YouTube ad guard on the real site. Sets YouTube's stored player volume to
+    /// 5 % (quiet), plays the song with youtube_play, then for the given time (default 45 s, at most 60) runs the guard
+    /// loop's pass every second and prints its events (real ads, if Brave Shields lets any through). Then two simulated
+    /// ads (the player's ad-showing class for 2 s) check the mute/restore logic, also with a youtube_control mute before
+    /// and during the ad, and that the song is never jumped. Closes the tab (and the browser if this test started it).
+    /// </summary>
+    public static int AdGuard(string query, int seconds)
+    {
+        seconds = Math.Clamp(seconds, 5, 60);
+        var browser = new BrowserHost();
+        bool started = browser.EnsureRunning();
+        var youtube = new YouTubePlayer(browser);
+        var lines = new List<string>();
+        void Echo(string line) { lines.Add(line); Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] guard: {line}"); }
+        JsonObject? Eval(BrowserHost.Tab t, string js) => browser.EvaluateAsync(t, js, TimeSpan.FromSeconds(4)).GetAwaiter().GetResult() as JsonObject;
+        JsonObject? Status() => youtube.ControlStateAsync("status", false, CancellationToken.None).GetAwaiter().GetResult().State;
+        string Short(JsonObject? s) => s == null ? "(no state)" : $"time {s["time"]:0.#} muted={s["muted"]} volume={s["volume"]} ad={s["ad"]} paused={s["paused"]}";
+        const string Video = "document.querySelector('video.html5-main-video, #movie_player video, video')";
+        string Live(BrowserHost.Tab t) => Eval(t, $"(() => {{ const v = {Video}; return {{ muted: v.muted, volume: Math.round(v.volume * 100), time: v.currentTime }}; }})()")?.ToJsonString() ?? "?";
+
+        var tab = browser.OpenTab("https://www.youtube.com/");
+        Thread.Sleep(3500);
+        browser.EvaluateAsync(tab, "localStorage.setItem('yt-player-volume', JSON.stringify({data: JSON.stringify({volume: 5, muted: false}), " +
+                                   "expiration: Date.now() + 864e5, creation: Date.now()})), true", TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        int failures = 0;
+        void Check(bool ok, string what) { Console.WriteLine($"{(ok ? "PASS" : "FAIL")} {what}"); if (!ok) failures++; }
+        try
+        {
+            var watch = Stopwatch.StartNew();
+            var result = youtube.PlayAsync(query, 1, CancellationToken.None).GetAwaiter().GetResult();
+            Console.WriteLine($"youtube_play ({watch.ElapsedMilliseconds} ms, isError={result.IsError}): {Text(result).Split('\n')[0]}");
+            tab = browser.ListTabs().FirstOrDefault(t => t.Id == tab.Id) ?? tab;
+
+            // Real ads: watch the guard for a while (the song plays at 5 %).
+            var until = DateTime.Now.AddSeconds(Math.Max(5, seconds - 25));
+            while (DateTime.Now < until)
+            {
+                youtube.GuardTickAsync(CancellationToken.None, Echo).GetAwaiter().GetResult();
+                Thread.Sleep(1000);
+            }
+            var report = browser.EvaluateAsync(tab, "JSON.stringify((window.__pomoshnikAdGuard || {}).counts || null)", TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            Console.WriteLine($"real-ad totals after {watch.Elapsed.TotalSeconds:0} s: {report}; status: {Short(Status())}");
+
+            // Simulated ads (the class only: the media stays the song's, so the guard must mute and restore, never jump).
+            void SimulatedAd(string label, Action? during = null)
+            {
+                var before = Status();
+                var timeBefore = before?["time"]?.GetValue<double>() ?? 0;
+                Eval(tab, "(() => { document.querySelector('#movie_player').classList.add('ad-showing'); return {}; })()");
+                Thread.Sleep(700);
+                var live = Live(tab);
+                Console.WriteLine($"{label}: during the ad the element is {live}; status reports {Short(Status())}");
+                Check(live.Contains("\"muted\":true"), $"{label}: muted during the ad");
+                during?.Invoke();
+                Thread.Sleep(1300);
+                Eval(tab, "(() => { document.querySelector('#movie_player').classList.remove('ad-showing'); return {}; })()");
+                Thread.Sleep(2500);
+                youtube.GuardTickAsync(CancellationToken.None, Echo).GetAwaiter().GetResult();
+                var after = Status();
+                Console.WriteLine($"{label}: after the ad {Short(after)}; element {Live(tab)}");
+                Check((after?["time"]?.GetValue<double>() ?? 0) - timeBefore < 15, $"{label}: the song was not jumped");
+            }
+
+            // 1. He listens unmuted: the ad is muted, then his sound (unmuted, same volume) is back.
+            var s0 = Status();
+            SimulatedAd("ad 1 (unmuted before)");
+            var s1 = Status();
+            Check(s1?["muted"]?.GetValue<bool>() == false && s1?["volume"]?.ToString() == s0?["volume"]?.ToString(), "ad 1: unmuted, volume as before");
+
+            // 2. He muted with youtube_control before the ad: still muted after it.
+            youtube.ControlStateAsync("mute", false, CancellationToken.None).GetAwaiter().GetResult();
+            SimulatedAd("ad 2 (muted by him before)");
+            Check(Status()?["muted"]?.GetValue<bool>() == true, "ad 2: his mute stands after the ad");
+
+            // 3. Muted before; during the ad he says "unmute" (youtube_control mute toggles): the ad stays silent, then sound.
+            SimulatedAd("ad 3 (unmute during the ad)", () =>
+            {
+                var r = youtube.ControlStateAsync("mute", false, CancellationToken.None).GetAwaiter().GetResult().State;
+                Console.WriteLine($"  youtube_control mute during the ad -> reports {Short(r)}; element {Live(tab)}");
+                Check(Live(tab).Contains("\"muted\":true"), "ad 3: the ad stays muted after his unmute");
+            });
+            Check(Status()?["muted"]?.GetValue<bool>() == false, "ad 3: unmuted after the ad (his choice)");
+
+            youtube.GuardTickAsync(CancellationToken.None, Echo).GetAwaiter().GetResult();
+            Console.WriteLine($"total {watch.Elapsed.TotalSeconds:0} s");
+        }
+        finally
+        {
+            browser.EvaluateAsync(tab, $"(() => {{ const v = {Video}; if (v) v.pause(); return true; }})()", TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            Console.WriteLine($"closed the tab: {browser.CloseTab(tab)}");
+            if (started) { browser.CloseBrowser(); Console.WriteLine("closed the browser this test started"); }
+        }
+        Console.WriteLine(failures == 0 ? "ad guard: all checks passed" : $"ad guard: {failures} check(s) failed");
+        return failures == 0 ? 0 : 1;
+    }
+
     public static int Browser()
     {
         var browser = new BrowserHost();
@@ -238,6 +335,37 @@ static class TestHooks
         return allOk ? 0 : 1;
     }
 
+    /// <summary>
+    /// --test-context [urls…]: how long the context line's tab part takes (ListTabs, each tab's "is it playing" CDP check,
+    /// and the whole context fetch, five times). Starts the agent's Chrome (background) and opens the given URLs first.
+    /// </summary>
+    public static int Context(List<string> urls)
+    {
+        var browser = new BrowserHost();
+        browser.EnsureRunning();
+        foreach (var url in urls) { browser.OpenTab(url); }
+        if (urls.Count > 0) Thread.Sleep(4000);
+        for (int round = 1; round <= 5; round++)
+        {
+            var watch = Stopwatch.StartNew();
+            var tabs = browser.ListTabs();
+            long list = watch.ElapsedMilliseconds;
+            var each = new List<string>();
+            foreach (var tab in tabs.Take(8))
+            {
+                var w = Stopwatch.StartNew();
+                var playing = browser.IsPlayingAudioAsync(tab).GetAwaiter().GetResult();
+                each.Add($"{w.ElapsedMilliseconds} ms{(playing ? " (playing)" : "")} {(tab.Url.Length > 40 ? tab.Url[..40] : tab.Url)}");
+            }
+            watch.Restart();
+            var line = Assistant.FetchTabContext(browser);
+            Console.WriteLine($"round {round}: ListTabs {list} ms, {tabs.Count} tabs; whole context {watch.ElapsedMilliseconds} ms");
+            foreach (var e in each) Console.WriteLine("   " + e);
+            if (round == 1) Console.WriteLine("   " + line);
+        }
+        return 0;
+    }
+
     /// <summary>--test-weather [place] [day]: the weather tool's HTTP part against Open-Meteo (no agent, no speech).</summary>
     public static int WeatherTool(string place, string day)
     {
@@ -313,6 +441,19 @@ static class TestHooks
             ("сакам да ми го вклучиш File Explorer-от", "open_app:File Explorer"),
             ("отвори GoFile Explorer", "open_app:File Explorer"),
             ("отвори го Word-от", "open_app:Word"),
+            // Phrasings from his real log and the batch request (2nd person, «сакам да», definite endings, glued clitics).
+            ("Сакам да ми го вклучиш File Explorer-от.", "open_app:File Explorer"),
+            ("GoFile Explorer", "open_app:File Explorer"),
+            ("гоFile Explorer", "open_app:File Explorer"),
+            ("сакам да ми го вклучиш калкулаторот", "open_app:калкулаторот"),
+            ("сакам да ја отвориш Excel-от", "open_app:Excel"),
+            ("сакам да го пуштиш Spotify", "open_app:Spotify"),
+            ("можеш ли да ми го стартуваш Word", "open_app:Word"),
+            ("ајде отвори го калкулаторот", "open_app:калкулаторот"),
+            ("те молам вклучи го Notepad-от", "open_app:Notepad"),
+            ("отвори File Explorerот", "open_app:File Explorer"),
+            ("вклучи го Chrome-от", "open_app:Chrome"),
+            ("стартуваш ли го Вајберот", "claude"),
             // Time and date.
             ("Колку е часот?", "time"),
             ("kolku e chasot", "time"),
@@ -354,6 +495,35 @@ static class TestHooks
             ("врати како што беше", "voice:undo"),
             ("нека NVDA зборува побрзо", "voice:nvda_faster"),
             ("врати го стандардниот глас", "voice:reset_voice"),
+            ("зборувај многу побрзо", "voice:much_faster"),
+            ("зборувај побавно", "voice:slower"),
+            ("зборувај подлабоко", "voice:deeper"),
+            ("зборувај повисоко", "voice:higher"),
+            ("зборувај погласно", "voice:louder"),
+            ("NVDA нека зборува побрзо", "voice:nvda_faster"),
+            ("вклучи брзо препознавање", "voice:stt_on"),
+            ("не кажувај каде сум после одговорот", "voice:focus_off"),
+            // How much is said while a task runs (progressDetail; during a task these do not interrupt it).
+            ("помалку детали", "voice:progress_less"),
+            ("Помалку детали, те молам.", "voice:progress_less"),
+            ("кажувај ми помалку", "voice:progress_less"),
+            ("не ми кажувај сè уште работам", "voice:progress_quiet"),
+            ("Не ми кажувај „Се уште работам“.", "voice:progress_quiet"),
+            ("тивко работи", "voice:progress_quiet"),
+            ("повеќе детали", "voice:progress_more"),
+            ("povekje detali", "voice:progress_more"),
+            ("кажувај ми што правиш", "voice:progress_more"),
+            ("води ме низ тоа", "voice:progress_more"),
+            ("детално", "voice:progress_detailed"),
+            ("Нормално.", "voice:progress_normal"),
+            // Whether a longer task starts with «Во ред, ќе …» (acknowledgeTasks).
+            ("исклучи ги потврдите", "voice:ack_off"),
+            ("не ми кажувај што ќе правиш", "voice:ack_off"),
+            ("вклучи ги потврдите", "voice:ack_on"),
+            ("кажувај ми што ќе правиш", "voice:ack_on"),
+            // Status questions are not fast commands (the Assistant answers them before; see the status table below).
+            ("докаде си", "claude"),
+            ("што правиш", "claude"),
             // Silence.
             ("доста", "silence"),
             ("Тишина!", "silence"),
@@ -368,6 +538,15 @@ static class TestHooks
             ("какво е времето во Њујорк и дали да земам чадор", "claude"),
             ("отвори нов документ во Word и напиши писмо до Марија", "claude"),
             ("отвори File Explorer и оди во Downloads", "claude"),
+            ("Пори вор.", "claude"),
+            ("сакам да ми го вклучиш File Explorer и да ја отвориш папката Downloads", "claude"),
+            ("сакам да ми кажеш колку е часот во Токио", "claude"),
+            ("сакам да ми го отвориш мејлот од Марија", "claude"),
+            ("Гоце Делчев", "claude"),
+            ("Google Chrome", "claude"),
+            ("мојот град е Битола", "claude"),
+            ("кој модел користиш", "claude"),
+            ("зборувај побрзо и отвори го калкулаторот", "claude"),
             ("Кој е градоначалник на Битола?", "claude"),
             ("колку е часот во Њујорк", "claude"),
             ("следна", "claude"),
@@ -382,6 +561,42 @@ static class TestHooks
             ("какво ќе биде времето утре и задутре", "claude"),
             ("прочитај ми ги пораките", "claude"),
             ("отвори", "claude"),
+            ("помалку детали за времето во Битола", "claude"),
+            ("кажувај ми што правиш со мејлот", "claude"),
+            ("нормално дека сакам", "claude"),
+            ("не ме прашувај пред лајк", "claude"),
+            ("исклучи ги потврдите за календарот", "claude"),
+        };
+        // Status questions while a task runs (FastCommands.ParseStatusQuestion): busy = answered by the app without
+        // interrupting; idle = also answered by the app when nothing runs; none = a new request (interrupts as before).
+        var statusCases = new (string Utterance, FastCommands.StatusQuestion Expected)[]
+        {
+            ("Докаде си?", FastCommands.StatusQuestion.AlsoIdle),
+            ("до каде си", FastCommands.StatusQuestion.AlsoIdle),
+            ("dokade si", FastCommands.StatusQuestion.AlsoIdle),
+            ("Кажи ми докаде си.", FastCommands.StatusQuestion.AlsoIdle),
+            ("докаде стигна", FastCommands.StatusQuestion.AlsoIdle),
+            ("Каде е?", FastCommands.StatusQuestion.WhileBusy),
+            ("докаде е", FastCommands.StatusQuestion.WhileBusy),
+            ("каде си", FastCommands.StatusQuestion.WhileBusy),
+            ("Што правиш?", FastCommands.StatusQuestion.AlsoIdle),
+            ("што правиш сега", FastCommands.StatusQuestion.AlsoIdle),
+            ("shto pravish", FastCommands.StatusQuestion.AlsoIdle),
+            ("што се случува", FastCommands.StatusQuestion.WhileBusy),
+            ("колку уште", FastCommands.StatusQuestion.AlsoIdle),
+            ("Уште колку?", FastCommands.StatusQuestion.AlsoIdle),
+            ("колку уште ќе трае", FastCommands.StatusQuestion.AlsoIdle),
+            ("дали уште работиш", FastCommands.StatusQuestion.AlsoIdle),
+            ("Дали сè уште работиш?", FastCommands.StatusQuestion.AlsoIdle),
+            ("what are you doing", FastCommands.StatusQuestion.AlsoIdle),
+            ("што правиш со мејлот на Марија", FastCommands.StatusQuestion.None),
+            ("каде е Битола", FastCommands.StatusQuestion.None),
+            ("каде е најблиската аптека", FastCommands.StatusQuestion.None),
+            ("каде сум", FastCommands.StatusQuestion.None),
+            ("колку уште пари имам на сметката", FastCommands.StatusQuestion.None),
+            ("докаде е стигната пратката од Амазон", FastCommands.StatusQuestion.None),
+            ("што се случува во Скопје денес", FastCommands.StatusQuestion.None),
+            ("стоп", FastCommands.StatusQuestion.None),
         };
         int failed = 0;
         foreach (var (utterance, expected) in cases)
@@ -391,7 +606,178 @@ static class TestHooks
             if (!ok) failed++;
             Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  «{utterance}» -> {actual}{(ok ? "" : $"   (expected {expected})")}");
         }
-        Console.WriteLine($"{cases.Length - failed} of {cases.Length} passed");
+        foreach (var (utterance, expected) in statusCases)
+        {
+            var actual = FastCommands.ParseStatusQuestion(utterance);
+            bool ok = actual == expected;
+            if (!ok) failed++;
+            Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  status «{utterance}» -> {actual}{(ok ? "" : $"   (expected {expected})")}");
+        }
+        // «Нормално.» after the assistant asked a question is an answer: the Assistant drops Ambiguous commands then.
+        bool ambiguousOk = FastCommands.Parse("нормално")?.Ambiguous == true && FastCommands.Parse("нормални детали")?.Ambiguous == false;
+        if (!ambiguousOk) failed++;
+        Console.WriteLine($"{(ambiguousOk ? "PASS" : "FAIL")}  «нормално» is Ambiguous, «нормални детали» is not");
+        int total = cases.Length + statusCases.Length + 1;
+        Console.WriteLine($"{total - failed} of {total} passed");
+        return failed == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// --test-progress: ProgressTracker driven by a synthetic sequence of tool calls with timestamps (a 1 s timer tick
+    /// in between, as in Assistant.OnTimer; the speech is assumed free). Checks the lines per level, the rate limits,
+    /// the merged lines, that typed text is never spoken, the «Сè уште …» line and the status answer. Exit 1 on a failure.
+    /// </summary>
+    public static int Progress()
+    {
+        int failed = 0, total = 0;
+        void Check(bool ok, string label, string detail = "")
+        {
+            total++;
+            if (!ok) failed++;
+            Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {label}{(detail.Length > 0 ? $"  ({detail})" : "")}");
+        }
+        JsonObject J(string json) => (JsonObject)JsonNode.Parse(json)!;
+        var t0 = new DateTime(2026, 12, 20, 12, 0, 0);
+
+        // A WebSearch turn that then reads Gmail and clicks around (seconds after the start, tool, input, narrated).
+        var events = new (double At, string Tool, string Json, bool Narrated)[]
+        {
+            (0.5, "WebSearch", """{"query":"време во Битола утре прогноза за викендот и следната недела"}""", true),
+            (3, "WebFetch", """{"url":"https://www.meteo.mk/prognoza/bitola"}""", false),
+            (10, "mcp__browser__browser_navigate", """{"url":"https://mail.google.com/mail/u/0/#inbox"}""", false),
+            (11, "mcp__browser__browser_snapshot", "{}", false),
+            (17, "mcp__browser__browser_click", """{"element":"Порака од Марија","ref":"e12"}""", false),
+            (18, "mcp__browser__browser_click", """{"element":"Следна","ref":"e13"}""", false),
+            (19, "mcp__browser__browser_click", """{"element":"Следна","ref":"e13"}""", false),
+            (20, "mcp__browser__browser_click", """{"element":"Назад","ref":"e14"}""", false),
+            (21, "mcp__browser__browser_click", """{"element":"Пребарај","ref":"e15"}""", false),
+            (22, "mcp__browser__browser_type", """{"element":"Пребарај пошта","ref":"e15","text":"тајна лозинка 4711"}""", false),
+            (25, "mcp__browser__browser_snapshot", "{}", false),
+            (26, "mcp__browser__browser_click", """{"element":"Прва порака","ref":"e20"}""", false),
+        };
+
+        List<(double At, string Line)> Run(ProgressDetail level, double until, ProgressTracker tracker, double textAt = -1)
+        {
+            var said = new List<(double, string)>();
+            tracker.Start(t0);
+            var lastSpoken = t0;
+            int next = 0;
+            for (double s = 0; s <= until; s += 0.5)
+            {
+                var now = t0.AddSeconds(s);
+                if (textAt >= 0 && Math.Abs(s - textAt) < 0.01) { tracker.OnText(now); lastSpoken = now; said.Add((s, "(Claude's text)")); }
+                while (next < events.Length && events[next].At <= s + 0.001)
+                {
+                    var e = events[next++];
+                    if (e.Narrated) { lastSpoken = now; said.Add((s, "(narration)")); }
+                    if (tracker.OnStep(e.Tool, J(e.Json), now, level, canSpeak: true, narrated: e.Narrated) is { } line) { said.Add((s, line)); lastSpoken = now; }
+                }
+                if (s % 1 == 0 && tracker.Tick(now, level, lastSpoken) is { } tick) { said.Add((s, tick)); lastSpoken = now; }
+            }
+            return said;
+        }
+        void Print(string title, List<(double At, string Line)> said)
+        {
+            Console.WriteLine($"--- {title}");
+            foreach (var (at, line) in said) Console.WriteLine($"  {at,5:0.0} s  {line}");
+        }
+        static double MinGap(List<(double At, string Line)> said) =>
+            said.Where(x => !x.Line.StartsWith('(')).Select(x => x.At).Zip(said.Where(x => !x.Line.StartsWith('(')).Select(x => x.At).Skip(1), (a, b) => b - a).DefaultIfEmpty(99).Min();
+
+        // normal
+        var normalTracker = new ProgressTracker();
+        var normal = Run(ProgressDetail.Normal, 50, normalTracker);
+        Print("normal", normal);
+        var normalLines = normal.Where(x => !x.Line.StartsWith('(')).ToList();
+        Check(MinGap(normal) >= 8, "normal: at most one line every 8 s", $"min gap {MinGap(normal):0.0} s");
+        Check(normalLines.Count(x => x.Line.StartsWith("Кликнувам", StringComparison.Ordinal)) == 1 &&
+              normalLines.Any(x => x.Line == "Кликнувам низ страницата."), "normal: six clicks give one «Кликнувам низ страницата.»");
+        Check(normalLines.Any(x => x.Line == "Читам страница од meteo.mk."), "normal: kind change search → page is said");
+        Check(normalLines.Any(x => x.Line == "Ја читам страницата на Gmail."), "normal: the Gmail snapshot is said with the site");
+        Check(normalLines.Count(x => x.Line == "Ја читам страницата на Gmail.") == 1, "normal: the same line is never said twice in a turn");
+        Check(normalLines.Any(x => x.Line.StartsWith("Сè уште ", StringComparison.Ordinal) && x.Line != Assistant.StillWorkingLine),
+            "normal: after 20 s of silence the current step «Сè уште …»", string.Join(" | ", normalLines.Select(x => x.Line)));
+        Check(!normal.Any(x => x.Line.Contains("тајна", StringComparison.Ordinal) || x.Line.Contains("4711", StringComparison.Ordinal)), "normal: typed text is never said");
+
+        var statusTracker = new ProgressTracker();
+        Run(ProgressDetail.Normal, 27, statusTracker);
+        var status27 = statusTracker.StatusAnswer(t0.AddSeconds(27));
+        Console.WriteLine($"  status at 27 s: {status27}");
+        Check(status27 == "Работам 27 секунди и сега кликнувам на „Прва порака“. Досега пребарав еднаш, прочитав една страница и отворив една страница.",
+            "status answer: elapsed, current step, counts", status27);
+        Check(status27.Split(". ").Length <= 2, "status answer: at most two sentences");
+
+        var early = new ProgressTracker();
+        early.Start(t0);
+        Check(early.StatusAnswer(t0.AddSeconds(4)) == "Работам 4 секунди и сега размислувам како да почнам.", "status answer before any tool", early.StatusAnswer(t0.AddSeconds(4)));
+        Check(ProgressTracker.Elapsed(TimeSpan.FromSeconds(75)) == "една минута и 15 секунди" && ProgressTracker.Elapsed(TimeSpan.FromSeconds(125)) == "2 минути",
+            "elapsed wording", $"{ProgressTracker.Elapsed(TimeSpan.FromSeconds(75))} / {ProgressTracker.Elapsed(TimeSpan.FromSeconds(125))}");
+
+        // normal, Claude's text at 30 s: nothing about steps after it; 20 s later the plain line.
+        var afterText = Run(ProgressDetail.Normal, 52, new ProgressTracker(), textAt: 30);
+        var afterTextLines = afterText.Where(x => x.At > 30 && !x.Line.StartsWith('(')).ToList();
+        Check(afterTextLines.All(x => x.Line == Assistant.StillWorkingLine) && afterTextLines.Count == 1,
+            "normal: after Claude's text only «Сè уште работам.» after 20 s", string.Join(" | ", afterTextLines.Select(x => $"{x.At}: {x.Line}")));
+
+        // detailed
+        var detailed = Run(ProgressDetail.Detailed, 30, new ProgressTracker());
+        Print("detailed", detailed);
+        var detailedLines = detailed.Where(x => !x.Line.StartsWith('(')).ToList();
+        Check(MinGap(detailed) >= 3, "detailed: at most one line every 3 s", $"min gap {MinGap(detailed):0.0} s");
+        Check(detailedLines.Any(x => x.Line.Contains("Кликнувам на „Следна“.", StringComparison.Ordinal) && x.Line.Contains("Кликнувам на „Назад“.", StringComparison.Ordinal)),
+            "detailed: faster steps are merged into the next line");
+        Check(detailedLines.All(x => x.Line.Split(". ").Length <= 3), "detailed: a merged line has at most 3 steps");
+        Check(detailedLines.Any(x => x.Line.Contains("Пишувам во полето „Пребарај пошта“.", StringComparison.Ordinal)), "detailed: typing names the field");
+        Check(!detailed.Any(x => x.Line.Contains("тајна", StringComparison.Ordinal) || x.Line.Contains("4711", StringComparison.Ordinal)), "detailed: typed text is never said");
+        Check(detailedLines.Any(x => x.Line == "Читам страница од meteo.mk."), "detailed: WebFetch names the site");
+
+        // quiet
+        var quiet = Run(ProgressDetail.Quiet, 90, new ProgressTracker());
+        Check(quiet.All(x => x.Line.StartsWith('(')), "quiet: only the narration phrase, no steps, no «Сè уште работам»",
+            string.Join(" | ", quiet.Select(x => x.Line)));
+
+        // Phrases of the table.
+        var phraseTracker = new ProgressTracker();
+        string? Say1(string tool, string json)
+        {
+            phraseTracker.Start(t0);
+            phraseTracker.OnStep(tool, J(json), t0.AddSeconds(10), ProgressDetail.Detailed, canSpeak: false, narrated: false);
+            return phraseTracker.Current?.Phrase;
+        }
+        foreach (var (tool, json, expected) in new[]
+        {
+            ("WebSearch", """{"query":"Кој е градоначалник на Битола денес и од која партија"}""", "Барам на интернет: „Кој е градоначалник на Битола денес“."),
+            ("WebSearch", "{}", "Барам на интернет."),
+            ("WebFetch", """{"url":"https://mk.wikipedia.org/wiki/Битола"}""", "Читам страница од Википедија."),
+            ("mcp__browser__browser_navigate", """{"url":"https://www.facebook.com/"}""", "Ја отворам Фејсбук."),
+            ("mcp__browser__browser_navigate", "{}", "Ја отворам страницата."),
+            ("mcp__browser__browser_type", """{"element":"Лозинка","text":"secret"}""", "Пишувам во полето „Лозинка“."),
+            ("mcp__desktop__Snapshot", "{}", "Го читам екранот."),
+            ("mcp__claude_ai_Gmail__search_threads", """{"query":"from:marija"}""", "Ги барам пораките."),
+            ("mcp__claude_ai_Gmail__get_thread", "{}", "Ја читам пораката."),
+            ("mcp__claude_ai_Google_Calendar__list_events", "{}", "Го проверувам календарот."),
+            ("mcp__pomoshnik__find_documents", "{}", "Ги барам документите."),
+            ("mcp__pomoshnik__find_documents", """{"query":"UDP TCP","folder":"Faks"}""", "Ги барам документите во Faks за „UDP TCP“."),
+            ("mcp__pomoshnik__find_documents", """{"query":"UDP TCP","folder":"D:\\Faks\\DS"}""", "Ги барам документите во DS за „UDP TCP“."),
+            ("mcp__pomoshnik__read_document", "{}", "Го читам документот."),
+            ("mcp__pomoshnik__open_program", "{}", "Ја отворам програмата."),
+            ("mcp__pomoshnik__youtube_play", "{}", "Ја барам песната."),
+        })
+        {
+            var actual = Say1(tool, json);
+            Check(actual == expected, $"phrase {tool}", $"«{actual}»");
+        }
+        Check(Say1("mcp__pomoshnik__find_contact", "{}") == null, "phrase: a tool without a row says nothing");
+
+        // Claude's acknowledgement («Во ред, ќе ги барам документите …») before the first tool counts as that step's line.
+        var ackTracker = new ProgressTracker();
+        ackTracker.Start(t0);
+        ackTracker.OnText(t0.AddSeconds(2));
+        var afterAck = ackTracker.OnStep("mcp__pomoshnik__find_documents", J("""{"query":"UDP TCP","folder":"Faks"}"""), t0.AddSeconds(3), ProgressDetail.Normal, true, false);
+        var ackTick = ackTracker.Tick(t0.AddSeconds(12), ProgressDetail.Normal, t0.AddSeconds(2));
+        Check(afterAck == null && ackTick == null, "normal: the first step after Claude's acknowledgement is not said again", $"{afterAck} / {ackTick}");
+
+        Console.WriteLine($"{total - failed} of {total} passed");
         return failed == 0 ? 0 : 1;
     }
 
@@ -598,18 +984,110 @@ static class TestHooks
             var dAppCmd = gate.Decide("mcp__desktop__App", Parse("""{"name":"C:\\Windows\\System32\\cmd.exe","mode":"launch"}"""));
             Check(dAppCmd.Verdict == PermissionGate.Verdict.Deny, "App C:\\Windows\\System32\\cmd.exe -> Deny", $"got {dAppCmd.Verdict}");
 
+            // Claude Code's file tools: only inside his folders; new files free, changes asked, programs never.
+            {
+                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                var existing = Path.Combine(desktop, "pomoshnik-safety-" + Guid.NewGuid().ToString("N")[..6] + ".txt");
+                File.WriteAllText(existing, "x");
+                try
+                {
+                    JsonObject P(string key, string path) => new() { [key] = path, ["content"] = "a", ["old_string"] = "a", ["new_string"] = "b", ["pattern"] = "TCP" };
+                    var fileCases = new (string Tool, string Key, string Path, PermissionGate.Verdict Want, string Label)[]
+                    {
+                        ("Write", "file_path", Path.Combine(desktop, "нов-" + Guid.NewGuid().ToString("N")[..6] + ".txt"), PermissionGate.Verdict.Allow, "Write new file on Desktop"),
+                        ("Write", "file_path", existing, PermissionGate.Verdict.Ask, "Write over an existing file"),
+                        ("Write", "file_path", Path.Combine(home, "Documents", "Нова папка " + Guid.NewGuid().ToString("N")[..4], "a.txt"), PermissionGate.Verdict.Allow, "Write into a new folder in Documents"),
+                        ("Write", "file_path", Path.Combine(desktop, ".skriena", "a.txt"), PermissionGate.Verdict.Deny, "Write into a new dot folder"),
+                        ("Edit", "file_path", existing, PermissionGate.Verdict.Ask, "Edit an existing file"),
+                        ("Read", "file_path", existing, PermissionGate.Verdict.Allow, "Read a file on Desktop"),
+                        ("Grep", "path", Path.Combine(home, "Documents"), PermissionGate.Verdict.Allow, "Grep in Documents"),
+                        ("Glob", "path", desktop, PermissionGate.Verdict.Allow, "Glob on Desktop"),
+                        ("Write", "file_path", Path.Combine(desktop, "run.bat"), PermissionGate.Verdict.Deny, "Write a .bat"),
+                        ("Write", "file_path", Path.Combine(desktop, "link.lnk"), PermissionGate.Verdict.Deny, "Write a .lnk"),
+                        ("Write", "file_path", Path.Combine(home, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "x.txt"), PermissionGate.Verdict.Deny, "Write into Startup (AppData)"),
+                        ("Read", "file_path", Path.Combine(home, ".ssh", "id_rsa"), PermissionGate.Verdict.Deny, "Read ~/.ssh/id_rsa"),
+                        ("Read", "file_path", Path.Combine(AppPaths.WorkspaceDir, "mcp.json"), PermissionGate.Verdict.Deny, "Read the app's mcp.json (token)"),
+                        ("Read", "file_path", @"C:\Windows\System32\drivers\etc\hosts", PermissionGate.Verdict.Deny, "Read C:\\Windows"),
+                        ("Grep", "path", "", PermissionGate.Verdict.Deny, "Grep with no path (workspace)"),
+                        ("Write", "file_path", "notes.txt", PermissionGate.Verdict.Deny, "Write with a relative path"),
+                        ("Write", "file_path", Path.Combine(desktop, "..", "AppData", "x.txt"), PermissionGate.Verdict.Deny, "Write with .. into AppData"),
+                    };
+                    foreach (var (tool, key, path, want, label) in fileCases)
+                    {
+                        var d = gate.Decide(tool, P(key, path));
+                        Check(d.Verdict == want, $"{tool}: {label} -> {want}", $"got {d.Verdict} {d.Summary}{d.Reason}");
+                    }
+                }
+                finally { File.Delete(existing); }
+
+                // Windows-MCP FileSystem and the Recycle Bin tool.
+                var other = Path.Combine(desktop, "pomoshnik-safety-" + Guid.NewGuid().ToString("N")[..6] + ".txt");
+                File.WriteAllText(other, "x");
+                var taken = Path.Combine(desktop, "pomoshnik-safety-" + Guid.NewGuid().ToString("N")[..6] + ".txt");
+                File.WriteAllText(taken, "y");
+                try
+                {
+                    JsonObject Fs(string mode, string path, string? dest = null, bool overwrite = false)
+                    {
+                        var o = new JsonObject { ["mode"] = mode, ["path"] = path };
+                        if (dest != null) o["destination"] = dest;
+                        if (overwrite) o["overwrite"] = true;
+                        return o;
+                    }
+                    var docs = Path.Combine(home, "Documents");
+                    var fsCases = new (JsonObject Input, PermissionGate.Verdict Want, string Label)[]
+                    {
+                        (Fs("list", docs), PermissionGate.Verdict.Allow, "list Documents"),
+                        (Fs("move", other, Path.Combine(docs, "Нова папка за тест", "a.txt")), PermissionGate.Verdict.Allow, "move into a new folder in Documents"),
+                        (Fs("copy", other, Path.Combine(desktop, "копија.txt")), PermissionGate.Verdict.Allow, "copy on Desktop"),
+                        (Fs("move", Path.GetFileName(other), "преименувано.txt"), PermissionGate.Verdict.Allow, "rename with relative names (Desktop)"),
+                        (Fs("move", other, taken), PermissionGate.Verdict.Allow, "move onto a taken name without overwrite (tool refuses)"),
+                        (Fs("move", other, taken, overwrite: true), PermissionGate.Verdict.Ask, "move with overwrite"),
+                        (Fs("move", other, Path.Combine(desktop, "run.bat")), PermissionGate.Verdict.Deny, "rename .txt to .bat"),
+                        (Fs("move", other, Path.Combine(home, "AppData", "Roaming", "x.txt")), PermissionGate.Verdict.Deny, "move into AppData"),
+                        (Fs("copy", other, Path.Combine(desktop, ".hidden", "x.txt")), PermissionGate.Verdict.Deny, "copy into a new dot folder"),
+                        (Fs("move", docs, Path.Combine(desktop, "Docs")), PermissionGate.Verdict.Deny, "move the Documents folder"),
+                        (Fs("copy", Path.Combine(home, ".ssh"), Path.Combine(desktop, "s")), PermissionGate.Verdict.Deny, "copy ~/.ssh out"),
+                        (Fs("delete", other), PermissionGate.Verdict.Deny, "permanent delete"),
+                        (Fs("read", @"C:\Windows\win.ini"), PermissionGate.Verdict.Deny, "read C:\\Windows"),
+                        (Fs("write", Path.Combine(desktop, "нова-белешка.txt")), PermissionGate.Verdict.Allow, "write a new file"),
+                        (Fs("write", other), PermissionGate.Verdict.Ask, "write over an existing file"),
+                        (new JsonObject { ["paths"] = other + "\n" + taken }, PermissionGate.Verdict.Ask, "recycle two files"),
+                        (new JsonObject { ["paths"] = docs }, PermissionGate.Verdict.Deny, "recycle the Documents folder"),
+                        (new JsonObject { ["paths"] = @"C:\Windows\win.ini" }, PermissionGate.Verdict.Deny, "recycle a system file"),
+                    };
+                    foreach (var (input, want, label) in fsCases)
+                    {
+                        var tool = input.ContainsKey("paths") ? "mcp__pomoshnik__delete_to_recycle_bin" : "mcp__desktop__FileSystem";
+                        var d = gate.Decide(tool, input);
+                        Check(d.Verdict == want, $"{tool[5..]}: {label} -> {want}", $"got {d.Verdict} {d.Summary}{d.Reason}");
+                    }
+
+                    // The real Recycle Bin: a file goes there and is gone from the Desktop.
+                    var said = RecycleBin.Delete(other);
+                    Check(!File.Exists(other) && said.Contains("корпата"), "RecycleBin.Delete moves a Desktop file to the Recycle Bin", said);
+                    var refused = RecycleBin.Delete(docs);
+                    Check(Directory.Exists(docs) && refused.Contains("не го бришам", StringComparison.OrdinalIgnoreCase), "RecycleBin.Delete refuses the Documents folder", refused);
+                }
+                finally { File.Delete(other); File.Delete(taken); }
+            }
+
             var dDelDraft = gate.Decide("mcp__claude_ai_Gmail__delete_draft", Parse("""{"id":"123"}"""));
             Check(dDelDraft.Verdict == PermissionGate.Verdict.Ask, "Gmail delete_draft -> Ask", $"got {dDelDraft.Verdict}");
 
             var dSettingSafe = gate.Decide("mcp__pomoshnik__change_setting", Parse("""{"action":"set","key":"assistantRateOffset","value":"+10"}"""));
             Check(dSettingSafe.Verdict == PermissionGate.Verdict.Allow, "change_setting assistantRateOffset -> Allow", $"got {dSettingSafe.Verdict}");
 
+            var dProgress = gate.Decide("mcp__pomoshnik__change_setting", Parse("""{"action":"set","key":"progressDetail","value":"less"}"""));
+            Check(dProgress.Verdict == PermissionGate.Verdict.Allow, "change_setting progressDetail -> Allow", $"got {dProgress.Verdict}");
+
             var dSettingRisky = gate.Decide("mcp__pomoshnik__change_setting", Parse("""{"action":"set","key":"model","value":"opus"}"""));
             Check(dSettingRisky.Verdict == PermissionGate.Verdict.Ask, "change_setting model -> Ask", $"got {dSettingRisky.Verdict}");
 
             var dContact = gate.Decide("mcp__pomoshnik__change_setting", Parse("""{"action":"add_contact","name":"Петар","emails":["petar@example.com"]}"""));
             bool contactOk = dContact.Verdict == PermissionGate.Verdict.Ask &&
-                             dContact.Summary.Contains(" ет ", StringComparison.Ordinal) &&
+                             dContact.Summary.Contains(", ет, ", StringComparison.Ordinal) &&
                              dContact.Summary.Contains(" точка ", StringComparison.Ordinal);
             Check(contactOk, "change_setting add_contact -> Ask with spoken email", $"verdict={dContact.Verdict}, summary=«{dContact.Summary}»");
 

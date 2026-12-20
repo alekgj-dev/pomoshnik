@@ -36,6 +36,7 @@ sealed class Speech : IDisposable
     string _voiceMode = "pitch";
     int _pitchOffset = -12;
     int _rateOffset;
+    int _volumeOffset;
     DateTime _nextVoiceCheck = DateTime.MinValue;
     bool _announcedNvdaOff;
     bool _held;
@@ -67,6 +68,7 @@ sealed class Speech : IDisposable
         _voiceMode = initial.AssistantVoice;
         _pitchOffset = initial.AssistantPitchOffset;
         _rateOffset = initial.AssistantRateOffset;
+        _volumeOffset = initial.AssistantVolumeOffset;
         Earcons.VolumePercent = initial.EarconVolume;
         _bridge = NvdaBridge.Instance;
         _bridge.Done += OnBridgeDone;
@@ -242,6 +244,7 @@ sealed class Speech : IDisposable
             fresh.SetOutputToDefaultAudioDevice();
             if (cyrillic != null) fresh.SelectVoice(cyrillic.Name);
             fresh.Rate = SapiRate(_rateOffset);
+            fresh.Volume = 100 + _volumeOffset;
             try { _sapi?.Dispose(); } catch { }
             _sapi = fresh;
             if (cyrillic != null && !_sapiCyrillic) _announcedNvdaOff = false; // say the Macedonian NVDA-off line once with it
@@ -460,7 +463,11 @@ sealed class Speech : IDisposable
             _endRequested = false;
             _idleSince = DateTime.MaxValue;
         }
+        UserTookOver?.Invoke();
     }
+
+    /// <summary>He pressed a key during busy (NVDA bridge): Assistant stops the automatic progress lines for this turn.</summary>
+    public event Action? UserTookOver;
 
     /// <summary>Maps Pomoshnik's -40..+40 assistant rate offset to SAPI's -10..+10 Rate scale.</summary>
     internal static int SapiRate(int rateOffset) =>
@@ -521,9 +528,10 @@ sealed class Speech : IDisposable
             _voiceMode = settings.AssistantVoice;
             _pitchOffset = settings.AssistantPitchOffset;
             _rateOffset = settings.AssistantRateOffset;
+            _volumeOffset = settings.AssistantVolumeOffset;
             if (_sapi != null)
             {
-                try { _sapi.Rate = SapiRate(_rateOffset); }
+                try { _sapi.Rate = SapiRate(_rateOffset); _sapi.Volume = 100 + _volumeOffset; }
                 catch (Exception ex) { Logger.Warn($"SAPI rate update failed: {ex.Message}"); }
             }
             if (_bridge is not { IsConnected: true } bridge) return;
@@ -533,6 +541,7 @@ sealed class Speech : IDisposable
                 voice = settings.AssistantVoice,
                 pitchOffset = settings.AssistantPitchOffset,
                 rateOffset = settings.AssistantRateOffset,
+                volumeOffset = settings.AssistantVolumeOffset,
                 announceFocus = settings.AnnounceFocusAfterTurn,
                 // Self-tests only: SendInput keys count as his (they are always "injected").
                 countInjectedKeys = Environment.GetEnvironmentVariable("POMOSHNIK_BRIDGE_TEST_INJECTED_KEYS") == "1",
@@ -540,31 +549,33 @@ sealed class Speech : IDisposable
         }
     }
 
-    /// <summary>Reads or adjusts NVDA's own speech rate (15..85) and volume (25..100) via the bridge add-on.</summary>
-    public async Task<(int Rate, int Volume, string Synth, string Voice)?> SetNvdaSpeechAsync(
-        int? rate = null,
-        int? rateDelta = null,
-        int? volume = null,
-        int? volumeDelta = null,
-        TimeSpan? timeout = null)
+    /// <summary>NVDA's own speech settings for the current synth (null = the synth does not have that setting).</summary>
+    public sealed record NvdaSpeechState(int? Rate, int? Volume, int? Pitch, bool? RateBoost, string Synth, string Voice);
+
+    /// <summary>
+    /// Reads (nvdaGet) or changes (nvdaSet) NVDA's own speech rate, volume, pitch and rate boost through the bridge add-on,
+    /// live and in NVDA's configuration. Absolute values or steps; the add-on enforces the bounds (rate never below 10,
+    /// volume never below 20, at most 40 points per request). Null when the add-on is not connected or did not answer.
+    /// </summary>
+    public async Task<NvdaSpeechState?> NvdaSpeechAsync(
+        int? rate = null, int? rateDelta = null, int? volume = null, int? volumeDelta = null,
+        int? pitch = null, int? pitchDelta = null, bool? rateBoost = null, TimeSpan? timeout = null)
     {
         if (_bridge is not { IsConnected: true } bridge) return null;
         var reqId = Guid.NewGuid().ToString("N");
+        bool set = rate != null || rateDelta != null || volume != null || volumeDelta != null || pitch != null || pitchDelta != null || rateBoost != null;
         var reply = await bridge.RequestAsync(new
         {
-            t = "nvdaSpeech",
+            t = set ? "nvdaSet" : "nvdaGet",
             reqId,
-            rate,
-            rateDelta,
-            volume,
-            volumeDelta,
-        }, reqId, timeout ?? TimeSpan.FromSeconds(2));
+            rate, rateDelta, volume, volumeDelta, pitch, pitchDelta, rateBoost,
+        }, reqId, timeout ?? TimeSpan.FromSeconds(2)).ConfigureAwait(false);
         if (reply == null) return null;
-        int curRate = reply["rate"] is JsonValue rv && rv.TryGetValue(out int r) ? r : 0;
-        int curVol = reply["volume"] is JsonValue vv && vv.TryGetValue(out int v) ? v : 0;
-        string synth = reply["synth"] is JsonValue sv && sv.TryGetValue(out string? s) ? s : "";
-        string voice = reply["voice"] is JsonValue vov && vov.TryGetValue(out string? vo) ? vo : "";
-        return (curRate, curVol, synth, voice);
+        static int? Int(JsonNode? n) => n is JsonValue v && v.TryGetValue(out int i) ? i : null;
+        static bool? Bool(JsonNode? n) => n is JsonValue v && v.TryGetValue(out bool b) ? b : null;
+        static string Str(JsonNode? n) => n is JsonValue v && v.TryGetValue(out string? s) ? s ?? "" : "";
+        return new NvdaSpeechState(Int(reply["rate"]), Int(reply["volume"]), Int(reply["pitch"]), Bool(reply["rateBoost"]),
+                                   Str(reply["synth"]), Str(reply["voice"]));
     }
 
     /// <summary>Queries NVDA's current foreground window and focused control via the bridge add-on.</summary>

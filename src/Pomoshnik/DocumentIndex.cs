@@ -414,12 +414,18 @@ static class DocumentIndex
         var lower = raw.ToLowerInvariant();
         if (KeyCache.TryGetValue(lower, out var key)) return key;
         key = NameMatcher.Key(lower).Replace(" ", "");
-        if (KeyCache.Count > 400_000) KeyCache.Clear();
-        KeyCache[lower] = key;
+        // ConcurrentDictionary.Count takes every internal lock (about a thousand once the cache is big): with many
+        // search threads that made one query take minutes in the long-running app. Count with a counter instead.
+        if (KeyCache.TryAdd(lower, key) && Interlocked.Increment(ref _keyCacheCount) > 400_000)
+        {
+            KeyCache.Clear();
+            Interlocked.Exchange(ref _keyCacheCount, 0);
+        }
         return key;
     }
 
     static readonly ConcurrentDictionary<string, char> FirstLetterCache = new(StringComparer.Ordinal);
+    static int _firstLetterCount, _keyCacheCount;
 
     /// <summary>The first letter of a word's key, from its first three characters only («Ч…» → c, "sh…" → s, "tch…" → c).</summary>
     static char FirstKeyLetter(ReadOnlySpan<char> word)
@@ -428,7 +434,7 @@ static class DocumentIndex
         if (FirstLetterCache.TryGetValue(head, out var c)) return c;
         var key = NameMatcher.Key(head);
         c = key.Length > 0 ? key[0] : ' ';
-        if (FirstLetterCache.Count < 100_000) FirstLetterCache[head] = c;
+        if (Volatile.Read(ref _firstLetterCount) < 100_000 && FirstLetterCache.TryAdd(head, c)) Interlocked.Increment(ref _firstLetterCount);
         return c;
     }
 
@@ -533,6 +539,11 @@ static class DocumentIndex
         public int IndexHits { get; set; }
         public int Extracted { get; set; }
         public bool Cold { get; set; }
+        /// <summary>The folders searched, when he named one («во Faks»); null = everywhere.</summary>
+        public IReadOnlyList<string>? Folders { get; set; }
+        /// <summary>Documents that hold every word (UDP and TCP), of all that hold at least one.</summary>
+        public int AllTerms { get; set; }
+        public int AnyTerm { get; set; }
         public int Documents { get; set; }
         public int Pending { get; set; }
         /// <summary>Where the time went (tests).</summary>
@@ -550,17 +561,19 @@ static class DocumentIndex
 
     /// <summary>The search. Never throws for bad input; the Windows index is bounded at 2 s, the whole call at about 1.2 s
     /// on a warm cache and 4–5 s on a cold one.</summary>
-    public static FindResult Find(string query, DateTime? after, DateTime? before, string kind, Engines engines = Engines.Both, int max = 5)
+    public static FindResult Find(string query, DateTime? after, DateTime? before, string kind, Engines engines = Engines.Both, int max = 5,
+                                  IReadOnlyList<string>? folders = null)
     {
         var watch = Stopwatch.StartNew();
         var terms = ParseTerms(query);
-        var result = new FindResult { Query = query, TermCount = terms.Count,
+        var result = new FindResult { Query = query, TermCount = terms.Count, Folders = folders,
                                       Terms = string.Join(" ", terms.Select(t => t.Prefix != null ? t.Prefix + "*" : "=" + t.Stem)) };
         var extensions = Kinds.TryGetValue(kind.Trim(), out var k) ? k : DocumentScope.Extensions;
         var from = after?.Date;
         var to = before?.Date.AddDays(1).AddTicks(-1);
         bool InFilter(string path, DateTime modified) =>
-            extensions.Contains(Path.GetExtension(path).ToLowerInvariant()) && (from == null || modified >= from) && (to == null || modified <= to);
+            extensions.Contains(Path.GetExtension(path).ToLowerInvariant()) && (from == null || modified >= from) && (to == null || modified <= to) &&
+            (folders == null || folders.Any(f => DocumentScope.IsUnder(path, f)));
 
         bool useCache = engines.HasFlag(Engines.Cache), useIndex = engines.HasFlag(Engines.Index);
         if (useCache) { EnsureLoaded(); StartBackground(); }
@@ -592,7 +605,7 @@ static class DocumentIndex
             if (!skipIndex)
             {
                 var indexTerms = terms.Select(t => new WindowsSearch.Term(t.Index, IndexPrefixes(t))).ToList();
-                var scopes = DocumentScope.Roots.Select(r => r.Path).ToList();
+                var scopes = folders?.ToList() ?? DocumentScope.Roots.Select(r => r.Path).ToList();
                 index = Task.Run(() => WindowsSearch.Query(indexTerms, scopes, extensions, from, to, indexBudget));
             }
         }
@@ -688,11 +701,22 @@ static class DocumentIndex
             for (int t = 0; t < terms.Count; t++)
                 if ((x.Matched & (1 << t)) != 0) x.Score += 4 * weights[t];
 
+        int all = terms.Count is > 0 and < 31 ? (1 << terms.Count) - 1 : 0;
+        result.AnyTerm = scored.Count;
+        result.AllTerms = all == 0 ? 0 : scored.Values.Count(x => (x.Matched & all) == all);
         long tWeighted = watch.ElapsedMilliseconds;
         // Details (repeated and close-together terms, the snippet) for the best ones, then the final order.
-        var top = scored.Values.OrderByDescending(s => s.Score).ThenByDescending(s => s.Entry.Ticks).Take(25).ToList();
-        Parallel.ForEach(top, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount - 1) },
-                         s => Detail(s, terms, useCache));
+        var top = scored.Values.OrderByDescending(s => s.Score).ThenByDescending(s => s.Entry.Ticks).Take(Math.Max(25, max + 5)).ToList();
+        // Bounded: a slow disk or a huge text must not hold the answer (Claude gives up on a tool after 90 s, in silence).
+        using (var detailCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(800, 8000 - watch.ElapsedMilliseconds))))
+        {
+            try
+            {
+                Parallel.ForEach(top, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 6), CancellationToken = detailCts.Token },
+                                 s => Detail(s, terms, useCache));
+            }
+            catch (OperationCanceledException) { Logger.Info($"find_documents: details cut off after {watch.ElapsedMilliseconds} ms"); }
+        }
         foreach (var s in top.OrderByDescending(s => s.Score).ThenByDescending(s => s.Entry.Ticks))
         {
             if (result.Hits.Count == max) break;
@@ -774,8 +798,9 @@ static class DocumentIndex
     static (string Key, string Stem)[] NameKeys(string path)
     {
         if (NameKeyCache.TryGetValue(path, out var keys)) return keys;
-        if (NameKeyCache.Count > 200_000) NameKeyCache.Clear();
-        return NameKeyCache[path] = Keys(Path.GetFileNameWithoutExtension(path).Replace('_', ' ')).ToArray();
+        keys = Keys(Path.GetFileNameWithoutExtension(path).Replace('_', ' ')).ToArray();
+        AddBounded(NameKeyCache, ref _nameKeyCount, 200_000, path, keys);
+        return keys;
     }
 
     /// <summary>The words of the spoken place of the file's folder (cached per folder).</summary>
@@ -783,8 +808,19 @@ static class DocumentIndex
     {
         var dir = Path.GetDirectoryName(path) ?? "";
         if (PlaceKeyCache.TryGetValue(dir, out var keys)) return keys;
-        if (PlaceKeyCache.Count > 100_000) PlaceKeyCache.Clear();
-        return PlaceKeyCache[dir] = Keys(DocumentScope.Place(path)).ToArray();
+        keys = Keys(DocumentScope.Place(path)).ToArray();
+        AddBounded(PlaceKeyCache, ref _placeKeyCount, 100_000, dir, keys);
+        return keys;
+    }
+
+    static int _nameKeyCount, _placeKeyCount;
+
+    /// <summary>Add to a cache that is emptied when it grows past limit (counted without ConcurrentDictionary.Count, which locks everything).</summary>
+    static void AddBounded<T>(ConcurrentDictionary<string, T> cache, ref int count, int limit, string key, T value)
+    {
+        if (!cache.TryAdd(key, value) || Interlocked.Increment(ref count) <= limit) return;
+        cache.Clear();
+        Interlocked.Exchange(ref count, 0);
     }
 
     sealed class Scored
@@ -1017,6 +1053,7 @@ static class DocumentIndex
             ? " (изменети" + (after is { } a ? " од " + a.ToString("d MMMM yyyy", Macedonian) : "") +
               (before is { } b ? " до " + b.ToString("d MMMM yyyy", Macedonian) : "") + ")"
             : "";
+        if (r.Folders is { Count: > 0 } fs) range += " во " + string.Join(", ", fs.Select(f => DocumentScope.Place(Path.Combine(f, "x"))));
         var sb = new StringBuilder();
         if (r.Hits.Count == 0)
         {
@@ -1027,7 +1064,9 @@ static class DocumentIndex
             if (r.TermCount > 0) sb.Append(" Прашај го за други зборови од документот или за името.");
             return sb.ToString();
         }
-        sb.Append($"Најдени документи за „{r.Query}“{range}, најдобриот прв:\n");
+        sb.Append($"Најдени документи за „{r.Query}“{range}, најдобриот прв");
+        if (r.TermCount > 1) sb.Append($" ({r.AllTerms} документи ги содржат сите зборови, {r.AnyTerm} барем еден; прикажани {r.Hits.Count})");
+        sb.Append(":\n");
         int i = 0;
         foreach (var h in r.Hits)
         {
@@ -1037,8 +1076,10 @@ static class DocumentIndex
             sb.Append($"   Патека: {h.Path}\n");
         }
         if (r.Note != null) sb.Append(r.Note).Append('\n');
-        sb.Append("[Кажи му го најдобриот во една реченица (име, каде е, датум) и понуди да го прочиташ: read_document со патеката. " +
-                  "Ако и вториот одговара подеднакво, спомни го и него.]");
+        sb.Append(r.Hits.Count > 5
+            ? "[Кажи му колку има, па прочитај му ги имињата кратко (без патеки, без извадоци) и прашај кој да го отвори или прочита.]"
+            : "[Кажи му го најдобриот во една реченица (име, каде е, датум) и понуди да го прочиташ: read_document со патеката. " +
+              "Ако и вториот одговара подеднакво, спомни го и него.]");
         return sb.ToString();
     }
 

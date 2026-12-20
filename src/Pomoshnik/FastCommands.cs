@@ -49,7 +49,11 @@ static class FastCommands
         public bool RainQuestion { get; init; }       // weather: «дали ќе врне» (always say the chance of rain)
         public string MediaAction { get; init; } = ""; // youtube_control action
         public string VoiceAction { get; init; } = ""; // SettingsController voice/NVDA action
+        public bool Ambiguous { get; init; }          // a bare word that may answer the assistant's question («нормално»)
     }
+
+    /// <summary>A status question («докаде си»): None, only while a task runs, or also when idle.</summary>
+    public enum StatusQuestion { None, WhileBusy, AlsoIdle }
 
     /// <summary>What the app said, and what the next Claude turn is told («апликацијата го отвори File Explorer»).</summary>
     public sealed record Outcome(string Spoken, string Done);
@@ -136,23 +140,73 @@ static class FastCommands
         }),
         ("deeper", new[]
         {
-            "подлабок глас", "по длабок глас", "зборувај со подлабок глас",
+            "зборувај подлабоко", "зборувај по длабоко", "зборувај пониско", "подлабок глас", "по длабок глас", "зборувај со подлабок глас",
             "понизок глас", "зборувај со понизок глас", "подлабоко зборувај",
             "deeper voice",
         }),
         ("higher", new[]
         {
-            "повисок глас", "по висок глас", "зборувај со повисок глас", "повисоко зборувај",
+            "зборувај повисоко", "зборувај по високо", "повисок глас", "по висок глас", "зборувај со повисок глас", "повисоко зборувај",
             "higher voice",
         }),
+        ("much_faster", new[] { "зборувај многу побрзо", "зборувај многу по брзо", "многу побрзо зборувај", "многу побрзо", "talk much faster" }),
+        ("much_slower", new[] { "зборувај многу побавно", "зборувај многу по бавно", "зборувај многу поспоро", "многу побавно зборувај", "многу побавно", "talk much slower" }),
+        ("louder", new[] { "зборувај погласно", "зборувај по гласно", "зборувај појако", "погласно зборувај", "speak louder", "talk louder" }),
+        ("quieter", new[] { "зборувај потивко", "зборувај по тивко", "потивко зборувај", "speak quieter", "talk quieter", "speak more quietly" }),
+        ("stt_on", new[] { "вклучи брзо препознавање", "вклучи го брзото препознавање", "вклучи брзо препознавање на говор", "вклучи го брзото препознавање на говор" }),
+        ("stt_off", new[] { "исклучи брзо препознавање", "исклучи го брзото препознавање", "исклучи брзо препознавање на говор", "исклучи го брзото препознавање на говор" }),
+        ("focus_off", new[] { "не кажувај каде сум после одговорот", "не кажувај каде сум по одговорот", "не ми кажувај каде сум после одговорот", "не кажувај каде сум после секој одговор" }),
+        ("focus_on", new[] { "кажувај каде сум после одговорот", "кажувај каде сум по одговорот", "кажувај ми каде сум после одговорот" }),
         ("same_voice", new[] { "зборувај со истиот глас", "истиот глас како nvda", "same voice as nvda" }),
         ("pitch_voice", new[] { "различен глас", "врати го подлабокиот глас", "different voice" }),
-        ("nvda_faster", new[] { "нека nvda зборува побрзо", "нека nvda зборува по брзо", "побрз nvda", "nvda побрзо", "nvda faster", "make nvda faster" }),
-        ("nvda_slower", new[] { "нека nvda зборува побавно", "нека nvda зборува по бавно", "нека nvda зборува поспоро", "побавен nvda", "nvda побавно", "nvda поспоро", "nvda slower", "make nvda slower" }),
+        ("nvda_faster", new[] { "nvda нека зборува побрзо", "nvda да зборува побрзо", "nvda нека зборува по брзо", "нека nvda зборува побрзо", "нека nvda зборува по брзо", "побрз nvda", "nvda побрзо", "nvda faster", "make nvda faster" }),
+        ("nvda_slower", new[] { "nvda нека зборува побавно", "nvda да зборува побавно", "nvda нека зборува поспоро", "нека nvda зборува побавно", "нека nvda зборува по бавно", "нека nvda зборува поспоро", "побавен nvda", "nvda побавно", "nvda поспоро", "nvda slower", "make nvda slower" }),
         ("nvda_louder", new[] { "нека nvda зборува погласно", "погласен nvda", "nvda louder" }),
         ("nvda_quieter", new[] { "нека nvda зборува потивко", "потивок nvda", "nvda quieter" }),
         ("undo", new[] { "врати како што беше", "поништи ја промената", "undo change" }),
         ("reset_voice", new[] { "врати го стандардниот глас", "ресетирај го гласот", "reset voice" }),
+        // How much he hears while a task runs (progressDetail). Said during a task, these do NOT interrupt it.
+        ("progress_less", new[] { "помалку детали", "кажувај ми помалку", "кажувај помалку", "зборувај помалку додека работиш",
+                                  "помалку зборувај додека работиш", "less detail", "less details" }),
+        ("progress_quiet", new[] { "не ми кажувај сè уште работам", "не кажувај сè уште работам", "немој да кажуваш сè уште работам",
+                                   "тивко работи", "работи тивко", "работи во тишина", "не ми кажувај што правиш", "work quietly" }),
+        ("progress_more", new[] { "повеќе детали", "кажувај ми што правиш", "кажувај што правиш", "води ме низ тоа",
+                                  "кажувај ми повеќе", "кажувај ми додека работиш", "more detail", "more details" }),
+        ("progress_detailed", new[] { "детално", "кажувај ми детално", "кажувај ми сè што правиш", "многу детали" }),
+        ("progress_normal", new[] { "нормално", "нормални детали", "нормално кажувај", "врати ги деталите на нормално" }),
+        // Whether a longer task starts with «Во ред, ќе …» (acknowledgeTasks). Never the yes/no safety confirmations.
+        ("ack_off", new[] { "исклучи ги потврдите", "исклучи потврди", "исклучи ја потврдата", "без потврди", "не ми потврдувај",
+                            "не потврдувај ги задачите", "не ми кажувај што ќе правиш", "не кажувај што ќе правиш",
+                            "не ми кажувај што ќе правиш на почетокот" }),
+        ("ack_on", new[] { "вклучи ги потврдите", "вклучи потврди", "вклучи ја потврдата", "потврдувај ги задачите",
+                           "кажувај ми што ќе правиш", "кажувај што ќе правиш", "кажи ми прво што ќе правиш",
+                           "кажувај ми на почетокот што ќе правиш" }),
+    };
+
+    /// <summary>
+    /// Bare words that are also ordinary answers to a question («Нормално.» = of course): when the assistant's last
+    /// line asked a question, these go to Claude instead (Assistant checks Command.Ambiguous).
+    /// </summary>
+    static readonly string[] AmbiguousVoicePhrases = { "нормално", "детално" };
+
+    /// <summary>
+    /// «Докаде си?» while a task runs: answered by the app from what it has seen (ProgressTracker.StatusAnswer); the
+    /// task continues. Whole utterance only («што правиш со мејлот на Марија» is a new request). IdleToo: also
+    /// answered by the app when nothing runs («Ништо не работам моментално.»); the others then go to Claude.
+    /// </summary>
+    static readonly (string Phrase, bool IdleToo)[] StatusPhrases =
+    {
+        ("каде е", false), ("докаде е", false), ("до каде е", false), ("каде си", false), ("каде стигна", false),
+        ("докаде си", true), ("до каде си", true), ("докаде стигна", true), ("до каде стигна", true), ("докаде стигнавме", true),
+        ("докаде сме", true), ("до каде сме", true), ("каде сме", false),
+        ("што правиш", true), ("што работиш", true), ("што правиш во моментов", true), ("што правиш моментално", true),
+        ("што се случува", false), ("што се случува со тоа", false),
+        ("колку уште", true), ("уште колку", true), ("колку уште ќе трае", true), ("уште колку ќе трае", true),
+        ("колку уште треба", true), ("колку ќе трае", false),
+        ("дали уште работиш", true), ("дали сè уште работиш", true), ("уште работиш", true), ("сè уште работиш", true),
+        ("работиш ли", true), ("работиш ли уште", true), ("дали работиш", true),
+        ("how far are you", true), ("what are you doing", true), ("whats happening", false), ("status", true),
+        ("are you still working", true), ("how long", false),
     };
 
     /// <summary>
@@ -230,7 +284,7 @@ static class FastCommands
     /// <summary>Verbs that open a program («отвори X»). «пушти» opens only programs from the alias table (it usually means music).</summary>
     static readonly string[] OpenVerbs =
     {
-        "отвори", "отворете", "отвориш", "отворите", "вклучи", "вклучете", "вклучиш", "вклучите", "стартувај", "стартувајте",
+        "отвори", "отворете", "отвориш", "отворите", "вклучи", "вклучете", "вклучиш", "вклучите", "стартувај", "стартувајте", "стартуваш", "стартувате", "стартува",
         "open", "start", "launch", "run",
     };
     static readonly string[] PlayVerbs = { "пушти", "пуштете", "пуштиш", "пуштите" };
@@ -351,6 +405,9 @@ static class FastCommands
     static readonly HashSet<string> ReadClipboardKeys = KeySet(ReadClipboardPhrases);
     static readonly Dictionary<string, string> VoiceControlKeys = VoiceControlPhrases
         .SelectMany(v => v.Phrases.Select(p => (Key: KeyOf(p), v.Action))).GroupBy(x => x.Key).ToDictionary(g => g.Key, g => g.First().Action);
+    static readonly HashSet<string> AmbiguousVoiceKeys = KeySet(AmbiguousVoicePhrases);
+    static readonly Dictionary<string, bool> StatusKeys = StatusPhrases
+        .Select(s => (Key: KeyOf(s.Phrase), s.IdleToo)).GroupBy(x => x.Key).ToDictionary(g => g.Key, g => g.First().IdleToo);
     static readonly Dictionary<string, string> MediaKeys = MediaPhrases
         .SelectMany(m => m.Phrases.Select(p => (Key: KeyOf(p), m.Action))).GroupBy(x => x.Key).ToDictionary(g => g.Key, g => g.First().Action);
     static readonly HashSet<string> WeatherCoreKeys = KeySet(WeatherCores);
@@ -424,10 +481,26 @@ static class FastCommands
         if (HelpKeys.Contains(key)) return new Command(Intent.Help, "help");
         if (ReadClipboardKeys.Contains(key)) return new Command(Intent.ReadClipboard, "read_clipboard");
         if (VoiceControlKeys.TryGetValue(key, out var voiceAction))
-            return new Command(Intent.VoiceControl, "voice_" + voiceAction) { VoiceAction = voiceAction };
+            return new Command(Intent.VoiceControl, "voice_" + voiceAction) { VoiceAction = voiceAction, Ambiguous = AmbiguousVoiceKeys.Contains(key) };
         if (MediaKeys.TryGetValue(key, out var action)) return new Command(Intent.Media, "media_" + action) { MediaAction = action };
         return ParseWeather(words) ?? ParseOpen(words);
     }
+
+    /// <summary>
+    /// «докаде си», «што правиш», «колку уште» and close variants, as the WHOLE utterance (politeness words aside).
+    /// Independent of the fastCommands setting: while a task runs it decides whether the task is interrupted.
+    /// </summary>
+    public static StatusQuestion ParseStatusQuestion(string text)
+    {
+        var all = Tokenize(text);
+        if (all.Count == 0 || all.Count > 8) return StatusQuestion.None;
+        if (StatusKeys.TryGetValue(Join(all), out var idle) || StatusKeys.TryGetValue(Join(StripFillers(all)), out idle))
+            return idle ? StatusQuestion.AlsoIdle : StatusQuestion.WhileBusy;
+        return StatusQuestion.None;
+    }
+
+    /// <summary>The progressDetail voice actions (they change how much is said during a task, so they never interrupt it).</summary>
+    public static bool IsProgressAction(Command? c) => c?.Intent == Intent.VoiceControl && c.VoiceAction.StartsWith("progress_", StringComparison.Ordinal);
 
     static Command? ParseWeather(List<Word> words)
     {
@@ -472,9 +545,19 @@ static class FastCommands
     {
         // «(можеш ли да) го отвориш X»: the clitic comes before the verb.
         words = words.SkipWhile(w => CliticKeys.Contains(w.Key)).ToList();
-        if (words.Count < 2) return null;
+        if (words.Count == 0) return null;
         bool play = PlayVerbKeys.Contains(words[0].Key);
-        if (!play && !OpenVerbKeys.Contains(words[0].Key)) return null;
+        if (!play && !OpenVerbKeys.Contains(words[0].Key))
+        {
+            // «GoFile Explorer», «гоКалкулаторот»: STT swallowed the verb and glued «го/ја» onto a program of the alias
+            // table. Only the alias table, and only when the word really starts with the glued clitic.
+            var first = words[0].Text;
+            bool glued = first.Length > 3 && (first.StartsWith("go", StringComparison.Ordinal) || first.StartsWith("го", StringComparison.Ordinal) ||
+                                              first.StartsWith("ја", StringComparison.Ordinal) || first.StartsWith("ja", StringComparison.Ordinal));
+            if (!glued || words.Count > 4 || TryMatchAliasExactOrDefinite(words.Select(w => w.Key).ToList(), out _)) return null;
+            return TryMatchAlias(words) is { } gluedAlias ? new Command(Intent.OpenApp, "open_app") { App = gluedAlias } : null;
+        }
+        if (words.Count < 2) return null;
         var name = words.Skip(1).ToList();
         while (name.Count > 0 && CliticKeys.Contains(name[0].Key)) name.RemoveAt(0);
         if (name.Count == 0) return null;
@@ -608,6 +691,25 @@ static class FastCommands
         if (scored.Count == 0 || scored[0].Score < StartMenuThreshold) return null;
         if (scored.Count > 1 && scored[1].Score > scored[0].Score - StartMenuLead) return null;
         return scored[0].s;
+    }
+
+    /// <summary>
+    /// open_program found nothing sure: up to 3 Start Menu programs (and alias-table programs) whose names look like
+    /// the spoken one (similarity ≥ 0.55), best first, for Claude to offer («Мислевте на Zoom Workplace?»).
+    /// </summary>
+    public static List<string> CloseCandidates(string spokenName, int max = 3)
+    {
+        var keys = Tokenize(spokenName).Where(w => !CliticKeys.Contains(w.Key)).Select(w => w.Key).ToList();
+        if (keys.Count == 0) return new List<string>();
+        var spoken = string.Join("", keys);
+        var stripped = spoken.Length > 4 && Regex.IsMatch(spoken, "(ot|ta|to|te)$") ? spoken[..^2] : spoken;
+        double Score(string key) => Math.Max(
+            Math.Max(NameMatcher.Similarity(spoken, key.Replace(" ", "")), NameMatcher.Similarity(stripped, key.Replace(" ", ""))),
+            key.Replace(" ", "").Contains(stripped, StringComparison.Ordinal) && stripped.Length >= 4 ? 0.8 : 0);
+        return StartMenuShortcuts().Select(sc => (Name: sc.Name, Score: Score(sc.Key)))
+            .Concat(Apps.Select(a => (Name: a.Names.FirstOrDefault(n => n.Any(char.IsAscii)) ?? a.Name, Score: a.Names.Max(n => Score(KeyOf(n))))))
+            .Where(x => x.Score >= 0.55).OrderByDescending(x => x.Score)
+            .Select(x => x.Name).Distinct(StringComparer.OrdinalIgnoreCase).Take(max).ToList();
     }
 
     // ---------------------------------------------------------------------------------------------- description
@@ -854,6 +956,14 @@ static class FastCommands
         {
             "faster" => ("set", "assistantRateOffset", "faster"),
             "slower" => ("set", "assistantRateOffset", "slower"),
+            "much_faster" => ("set", "assistantRateOffset", "much faster"),
+            "much_slower" => ("set", "assistantRateOffset", "much slower"),
+            "louder" => ("set", "assistantVolumeOffset", "louder"),
+            "quieter" => ("set", "assistantVolumeOffset", "quieter"),
+            "stt_on" => ("set", "sttRealtime", "on"),
+            "stt_off" => ("set", "sttRealtime", "off"),
+            "focus_on" => ("set", "announceFocusAfterTurn", "on"),
+            "focus_off" => ("set", "announceFocusAfterTurn", "off"),
             "deeper" => ("set", "assistantPitchOffset", "deeper"),
             "higher" => ("set", "assistantPitchOffset", "higher"),
             "same_voice" => ("set", "assistantVoice", "same"),
@@ -864,6 +974,13 @@ static class FastCommands
             "nvda_quieter" => ("set", "nvdaVolume", "quieter"),
             "undo" => ("undo", "", ""),
             "reset_voice" => ("reset_voice", "", ""),
+            "progress_less" => ("set", "progressDetail", "less"),
+            "progress_more" => ("set", "progressDetail", "more"),
+            "progress_quiet" => ("set", "progressDetail", "quiet"),
+            "progress_normal" => ("set", "progressDetail", "normal"),
+            "progress_detailed" => ("set", "progressDetail", "detailed"),
+            "ack_on" => ("set", "acknowledgeTasks", "on"),
+            "ack_off" => ("set", "acknowledgeTasks", "off"),
             _ => ("", "", ""),
         };
         if (call.Item1.Length == 0) return null;

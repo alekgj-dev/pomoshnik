@@ -18,6 +18,83 @@ sealed class YouTubePlayer
 
     public YouTubePlayer(BrowserHost browser) => _browser = browser;
 
+    // ------------------------------------------------------------------ ad guard
+    // The guard itself runs inside each YouTube page (guard() in agent\readers\youtube.js: mute, skip, jump to the
+    // ad's end, restore his sound). This loop only (re)installs it after full page loads, writes its events to the
+    // log and reports YouTube's "ad blockers are not allowed" dialog once. Every second while a YouTube tab is open
+    // in the app's browser, every 3 s otherwise; it never starts the browser.
+    public const string EnforcementLine =
+        "YouTube прикажа порака дека не дозволува блокирање реклами, па видеата можеби нема да се пуштаат. Тоа не го поправам сам. ";
+    CancellationTokenSource? _guardStop;
+    Action<string>? _say;
+    bool _enforcementSpoken;
+
+    /// <summary>Starts the background ad-guard loop (idempotent). say: speaks a line to him (the enforcement notice).</summary>
+    public void StartAdGuard(Action<string> say)
+    {
+        lock (_lock)
+        {
+            if (_guardStop != null) return;
+            _say = say;
+            _guardStop = new CancellationTokenSource();
+        }
+        var stop = _guardStop.Token;
+        _ = Task.Run(async () =>
+        {
+            Logger.Info("YouTube ad guard loop started");
+            while (!stop.IsCancellationRequested)
+            {
+                int youTubeTabs = 0;
+                try { youTubeTabs = await GuardTickAsync(stop); }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex) { Logger.Warn("YouTube ad guard: " + ex.Message); }
+                try { await Task.Delay(youTubeTabs > 0 ? 1000 : 3000, stop); } catch (OperationCanceledException) { break; }
+            }
+        });
+    }
+
+    public void StopAdGuard() { lock (_lock) { _guardStop?.Cancel(); _guardStop = null; } }
+
+    /// <summary>
+    /// One pass: installs the in-page guard in every YouTube tab of the app's browser (a no-op where it is installed)
+    /// and logs its events. Returns the number of YouTube tabs. Public for the --test-adguard hook.
+    /// </summary>
+    public async Task<int> GuardTickAsync(CancellationToken cancel, Action<string>? echo = null)
+    {
+        if (!_browser.IsRunning) return 0;
+        var tabs = _browser.ListTabs().Where(t => IsYouTube(t.Url) && !t.Url.Contains("/robots.txt")).ToList();
+        foreach (var tab in tabs)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (await PageScripts.CallAsync(_browser, tab, "youtube", "guard", TimeSpan.FromSeconds(3)) is not JsonObject report) continue;
+            foreach (var e in (report["events"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
+            {
+                var type = e["type"]?.ToString() ?? "";
+                var counts = report["counts"]?.ToJsonString();
+                var line = type switch
+                {
+                    "installed" => $"ad guard installed (youtube.js {report["version"]}{(e["replaced"] is JsonNode r ? ", replaced " + r : "")}) in {e["url"]}",
+                    "ad_start" => $"ad started (his sound before: muted={e["muted"]}, volume {e["volume"]}); muting it. Totals {counts}",
+                    "ad_skip_clicked" => "ad: clicked Skip",
+                    "ad_jumped_to_end" => $"ad could not be skipped: jumped to its end ({e["duration"]} s)",
+                    "ad_end" => $"ad ended after {e["seconds"]} s (skipped={e["skipped"]}, jumped={e["jumped"]}, muted by guard={e["mutedByGuard"]}); " +
+                                $"restored muted={e["restoredMuted"]}, volume {e["restoredVolume"]}. Totals {counts}",
+                    "overlay_closed" => "closed a banner ad over the video",
+                    "enforcement" => $"YouTube shows its \"ad blockers are not allowed\" dialog: «{e["text"]}» ({e["url"]})",
+                    _ => $"{type}: {e.ToJsonString()}",
+                };
+                if (type == "enforcement") Logger.Warn("YouTube ad guard: " + line); else Logger.Info("YouTube ad guard: " + line);
+                echo?.Invoke(line);
+                if (type == "enforcement" && !_enforcementSpoken)
+                {
+                    _enforcementSpoken = true; // once per app run
+                    _say?.Invoke(EnforcementLine + Helper.ContactLine());
+                }
+            }
+        }
+        return tabs.Count;
+    }
+
     public async Task<McpHttpServer.ToolResult> PlayAsync(string query, int pick, CancellationToken cancel)
     {
         query = query.Trim();
@@ -65,7 +142,7 @@ sealed class YouTubePlayer
         var title = chosen["title"]?.ToString() ?? "";
         var line = $"Се пушта: „{title}“, {chosen["channel"]}{Duration(chosen["duration"]?.ToString())}.";
         if (!playing) line = $"Го отворив „{title}“, но не почна да свири. Можеш да пробаш youtube_control со play.";
-        else if (ad) line += " Сега оди реклама; ќе се прескокне кога ќе може, или трае неколку секунди.";
+        else if (ad) line += " Сега оди реклама без звук; ќе се прескокне, па песната почнува.";
         var others = items.Select((item, i) => (item, i)).Where(x => x.i != pick - 1).Take(3)
             .Select(x => $"{x.i + 1}. „{x.item["title"]}“, {x.item["channel"]}{Duration(x.item["duration"]?.ToString())}");
         return McpHttpServer.ToolResult.Text(line + "\nДруги резултати: " + string.Join("; ", others) +

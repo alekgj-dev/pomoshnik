@@ -23,6 +23,7 @@ namespace Pomoshnik;
 ///   --test-fast "&lt;utterance&gt;"     the fast command an utterance would run (nothing is executed)
 ///   --test-fast-suite             table-driven self-test of the fast command patterns
 ///   --test-safety-suite           self-test of safety/permission gates, utterances, reading queue and settings
+///   --test-progress               progress narration (levels, rate limits, status answer) on a synthetic tool sequence
 ///   --test-find "&lt;query&gt;" [after] [before] [--cold]   find_documents per engine, with timings
 ///   --test-find-suite [--cold]    the find_documents test table: hit@1 / hit@3 per engine, cold and warm timing
 /// </summary>
@@ -73,6 +74,8 @@ static class Program
                     return TestHooks.Tool(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "{}");
                 case "--test-browser":
                     return TestHooks.Browser();
+                case "--test-adguard":
+                    return TestHooks.AdGuard(args.Length > 1 ? args[1] : "Тоше Проески", args.Length > 2 && int.TryParse(args[2], out var adSeconds) ? adSeconds : 45);
                 case "--test-webfetch":
                     return TestHooks.WebFetch(args.Skip(1));
                 case "--test-weather":
@@ -83,10 +86,14 @@ static class Program
                     return TestHooks.BrowserRace();
                 case "--test-fast":
                     return TestHooks.Fast(string.Join(' ', args.Skip(1)));
+                case "--test-context":
+                    return TestHooks.Context(args.Skip(1).ToList());
                 case "--test-fast-suite":
                     return TestHooks.FastSuite();
                 case "--test-safety-suite":
                     return TestHooks.SafetySuite();
+                case "--test-progress":
+                    return TestHooks.Progress();
                 case "--test-find":
                     return TestHooks.Find(args.Skip(1).ToList());
                 case "--test-find-suite":

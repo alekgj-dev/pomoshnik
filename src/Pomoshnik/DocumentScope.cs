@@ -159,6 +159,55 @@ static class DocumentScope
     /// The check read_document uses for a full path: under a root, every folder between them may be entered, and the
     /// file itself is a supported, visible, non-link document. Problem = a Macedonian sentence for Claude.
     /// </summary>
+    /// <summary>An existing folder that is a root or lies inside one, with no excluded folder on the way (AppData, hidden, …).</summary>
+    public static bool FolderInScope(string folder)
+    {
+        string full;
+        try { full = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(folder)); }
+        catch (Exception) { return false; }
+        if (!Directory.Exists(full)) return false;
+        var root = Roots.Where(r => SamePath(full, r.Path) || IsUnder(full, r.Path)).OrderByDescending(r => r.Path.Length).FirstOrDefault();
+        if (root == null) return false;
+        for (var dir = new DirectoryInfo(full); dir != null && !SamePath(dir.FullName, root.Path); dir = dir.Parent)
+            if (!MayEnter(dir)) return false;
+        return true;
+    }
+
+    /// <summary>His profile, a root or a known folder (Desktop, Documents, Downloads…): never moved or deleted.</summary>
+    public static bool IsRootOrKnownFolder(string path)
+    {
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return SamePath(path, profile) || Roots.Any(r => SamePath(path, r.Path)) || Places.Any(p => SamePath(path, p.Path));
+    }
+
+    /// <summary>
+    /// An existing file or folder inside the scope (a file: its folder in scope, its name not hidden-style «.x»).
+    /// </summary>
+    public static bool ExistingInScope(string fullPath)
+    {
+        if (Directory.Exists(fullPath)) return FolderInScope(fullPath);
+        if (!File.Exists(fullPath)) return false;
+        var name = System.IO.Path.GetFileName(fullPath);
+        return !name.StartsWith('.') && FolderInScope(System.IO.Path.GetDirectoryName(fullPath) ?? "");
+    }
+
+    /// <summary>
+    /// A path that may be created (a copy or move target): its nearest existing folder is in the scope, and no new
+    /// folder on the way (nor the name itself) is excluded («.ssh», «AppData», «$x»…).
+    /// </summary>
+    public static bool MayCreate(string fullPath)
+    {
+        var dir = System.IO.Path.GetDirectoryName(fullPath);
+        var newParts = new List<string> { System.IO.Path.GetFileName(fullPath) };
+        while (dir != null && !Directory.Exists(dir))
+        {
+            newParts.Add(System.IO.Path.GetFileName(dir));
+            dir = System.IO.Path.GetDirectoryName(dir);
+        }
+        if (dir == null || !FolderInScope(dir)) return false;
+        return newParts.All(p => p.Length > 0 && !p.StartsWith('.') && !p.StartsWith('$') && !ExcludedNames.Contains(p));
+    }
+
     public static (FileInfo? File, string? Problem) Check(string path)
     {
         string full;
@@ -246,35 +295,86 @@ static class DocumentScope
     /// list_documents' folder argument: a known folder by its Macedonian or English name, or any folder directly in
     /// the profile («Архива»); empty / unknown = every root.
     /// </summary>
-    public static IReadOnlyList<Root> PickRoots(string folder)
+    public static IReadOnlyList<Root> PickRoots(string folder) => MeansEverywhere(folder) ? Roots : TryPickFolder(folder) ?? Roots;
+
+    /// <summary>Empty, «сите», «секаде», "all": no folder.</summary>
+    public static bool MeansEverywhere(string folder) => NameMatcher.Key(folder) is "" or "site" or "all" or "se" or "sekade" or "everywhere";
+
+    /// <summary>The folder(s) he named: a known folder (Документи, Desktop…), or any folder by its name at any depth; null when none.</summary>
+    public static IReadOnlyList<Root>? TryPickFolder(string folder)
     {
         var key = NameMatcher.Key(folder);
-        if (key.Length == 0 || key is "site" or "all" or "se" or "sekade") return Roots;
         var aliases = new (string[] Keys, string Name)[]
         {
-            (new[] { "prez", "down" }, "Преземања"), (new[] { "dokum", "docum" }, "Документи"),
-            (new[] { "rabot", "povrs", "desk" }, "Работна површина"), (new[] { "slik", "pict", "foto" }, "Слики"),
-            (new[] { "muzik", "music" }, "Музика"), (new[] { "vide" }, "Видеа"), (new[] { "onedr", "vandr" }, "OneDrive"),
+            (new[] { "prezem", "downl" }, "Преземања"), (new[] { "dokum", "docum" }, "Документи"),
+            (new[] { "rabotnap", "povrs", "desk" }, "Работна површина"), (new[] { "slik", "pict", "foto" }, "Слики"),
+            (new[] { "muzik", "music" }, "Музика"), (new[] { "video" }, "Видеа"), (new[] { "onedr", "vandr" }, "OneDrive"),
         };
+        // Starts with, not contains: «Работа» (a folder of his) is not «Работна површина», «Faks - dokumenti» is not Documents.
         foreach (var (keys, name) in aliases)
-            if (keys.Any(key.Contains))
+            if (keys.Any(k => key.StartsWith(k, StringComparison.Ordinal)))
             {
                 var hits = Places.Where(p => p.Name == name).Select(p => new Root(p.Path, p.Name)).ToList();
                 if (hits.Count > 0) return hits;
             }
-        foreach (var root in Roots)
+        var found = FindFolders(folder);
+        return found.Count > 0 ? found.Select(f => new Root(f, System.IO.Path.GetFileName(f))).ToList() : null;
+    }
+
+    static readonly object FolderCacheLock = new();
+    static readonly Dictionary<string, (DateTime At, IReadOnlyList<string> Paths)> FolderCache = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Folders in the scope named like «folder» (any depth up to 5 below a root: «Faks» is Documents\Faks; «DS» is
+    /// Documents\Faks\Leten 2025-26\DS), the best and shallowest first; empty when none. «Faks/DS»
+    /// narrows: the last part, inside a folder named like the first. A full path that exists is taken as it is.
+    /// Bounded (about 1.5 s, 40,000 folders); cached a minute.
+    /// </summary>
+    public static IReadOnlyList<string> FindFolders(string folder)
+    {
+        folder = folder.Trim().Trim('"', '«', '»', '„', '“');
+        if (folder.Length == 0) return Array.Empty<string>();
+        if (System.IO.Path.IsPathFullyQualified(folder) && Directory.Exists(folder) && FolderInScope(folder))
+            return new[] { System.IO.Path.TrimEndingDirectorySeparator(folder) };
+        var key = NameMatcher.Key(folder);
+        lock (FolderCacheLock)
+            if (FolderCache.TryGetValue(key, out var c) && DateTime.UtcNow - c.At < TimeSpan.FromMinutes(1)) return c.Paths;
+
+        var parts = folder.Split(new[] { '/', '\\', '›', '>' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var target = parts.Length > 1 ? parts[^1] : folder;
+        var parent = parts.Length > 1 ? parts[0] : null;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var hits = new List<(string Path, double Score, int Depth, bool Exact)>();
+        var targetKey = NameMatcher.Key(target).Replace(" ", "");
+        var queue = new Queue<(DirectoryInfo Dir, int Depth)>(Roots.Select(r => (new DirectoryInfo(r.Path), 0)));
+        int seen = 0;
+        while (queue.Count > 0 && watch.ElapsedMilliseconds < 1500 && seen < 40_000)
         {
-            try
+            var (dir, depth) = queue.Dequeue();
+            IEnumerable<DirectoryInfo> children;
+            try { children = dir.EnumerateDirectories().ToList(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { continue; }
+            foreach (var child in children)
             {
-                var best = new DirectoryInfo(root.Path).EnumerateDirectories()
-                    .Where(MayEnter)
-                    .Select(d => (Dir: d, Score: NameMatcher.Score(folder, d.Name)))
-                    .Where(x => x.Score >= 0.8).OrderByDescending(x => x.Score).FirstOrDefault();
-                if (best.Dir != null) return new[] { new Root(best.Dir.FullName, best.Dir.Name) };
+                seen++;
+                if (!MayEnter(child)) continue;
+                var score = NameMatcher.Score(target, child.Name);
+                if (score >= 0.8 && (parent == null || child.FullName.Split('\\').Any(p => NameMatcher.Score(parent, p) >= 0.8)))
+                    hits.Add((child.FullName, score, depth, NameMatcher.Key(child.Name).Replace(" ", "") == targetKey));
+                if (depth < 5) queue.Enqueue((child, depth + 1));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
-        return Roots;
+        // A folder inside another hit (Faks\…\Faks - notes) is already covered by it.
+        // The same name as he said it beats a similar one («IV semestar» is not «V_semestar», «Faks» not «faks downloads»).
+        if (hits.Any(h => h.Exact)) hits.RemoveAll(h => !h.Exact);
+        var best = hits.OrderByDescending(h => Math.Round(h.Score, 1)).ThenBy(h => h.Depth).ToList();
+        var result = new List<string>();
+        foreach (var h in best)
+            if (!result.Any(r => SamePath(r, h.Path) || IsUnder(h.Path, r))) result.Add(h.Path);
+        var top = result.Take(3).ToList();
+        lock (FolderCacheLock) FolderCache[key] = (DateTime.UtcNow, top);
+        Logger.Info($"FindFolders «{folder}»: {top.Count} in {watch.ElapsedMilliseconds} ms ({seen} folders looked at): {string.Join(" | ", top)}");
+        return top;
     }
 
     // ---------------------------------------------------------------- paths

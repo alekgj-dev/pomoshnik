@@ -18,6 +18,9 @@ sealed class Settings
     /// <summary>POMOSHNIK_MODEL overrides it (tests use a cheaper model).</summary>
     public string Model => Environment.GetEnvironmentVariable("POMOSHNIK_MODEL") is { Length: > 0 } m ? m : GetString("model", "sonnet");
     public string Effort => GetString("effort", "low");
+    /// <summary>Optional Claude Code config folder (CLAUDE_CONFIG_DIR) for the Claude process, e.g. when the PC's default
+    /// Claude login is a different account than the one Pomoshnik should use. Empty = Claude Code's default (~\.claude).</summary>
+    public string ClaudeConfigDir => Environment.ExpandEnvironmentVariables(GetString("claudeConfigDir", "")).Trim();
     public string SttLanguage => GetString("sttLanguage", "mk");
     public string SttModel => GetString("sttModel", "scribe_v2");
     /// <summary>
@@ -41,6 +44,15 @@ sealed class Settings
     public int AssistantPitchOffset => _json["assistantPitchOffset"] is JsonValue v && v.TryGetValue(out int n) ? Math.Clamp(n, -40, 40) : -12;
     /// <summary>NVDA bridge: added to his NVDA speech rate for the assistant's lines (-40..40); default 0.</summary>
     public int AssistantRateOffset => _json["assistantRateOffset"] is JsonValue v && v.TryGetValue(out int n) ? Math.Clamp(n, -40, 40) : 0;
+    /// <summary>NVDA bridge: added to his NVDA volume for the assistant's lines (-50..0; 0 = as loud as NVDA); default 0.</summary>
+    public int AssistantVolumeOffset => _json["assistantVolumeOffset"] is JsonValue v && v.TryGetValue(out int n) ? Math.Clamp(n, -50, 0) : 0;
+    /// <summary>
+    /// Confirmation categories he switched off by voice («не прашувај ме пред …»; PermissionGate.OptOutCategories).
+    /// Sending, replying, forwarding, commenting, posting, deleting, sharing, paying and buying can never be listed.
+    /// </summary>
+    public IReadOnlyList<string> ConfirmOptOuts => _json["confirmOptOuts"] is JsonArray a
+        ? a.Select(n => n is JsonValue v && v.TryGetValue(out string? s) ? s : null).Where(s => s is { Length: > 0 } && PermissionGate.OptOutCategories.ContainsKey(s)).Select(s => s!).Distinct().ToList()
+        : Array.Empty<string>();
     /// <summary>NVDA bridge: after a turn, NVDA announces the focus once if it changed during the turn. Default true.</summary>
     public bool AnnounceFocusAfterTurn => _json["announceFocusAfterTurn"] is JsonValue v && v.TryGetValue(out bool b) ? b : true;
     /// <summary>0–100: volume of Pomoshnik's earcon tones (0 = muted, 100 = full). Default 100.</summary>
@@ -49,6 +61,20 @@ sealed class Settings
     public bool AutoListenAfterQuestion => _json["autoListenAfterQuestion"] is JsonValue v && v.TryGetValue(out bool b) && b;
     /// <summary>Reset the Claude conversation automatically after this many idle minutes (0 = off, max 240). Default 25.</summary>
     public int IdleResetMinutes => _json["idleResetMinutes"] is JsonValue v && v.TryGetValue(out int n) ? Math.Clamp(n, 0, 240) : 25;
+
+    /// <summary>
+    /// Claude starts a longer task with one short sentence restating it («Во ред, ќе ги барам документите во Faks …»);
+    /// the context line carries «Потврди ја задачата.» while this is on. Default true.
+    /// </summary>
+    public bool AcknowledgeTasks => _json["acknowledgeTasks"] is JsonValue v && v.TryGetValue(out bool b) ? b : true;
+
+    /// <summary>How much is said while a task runs: quiet | normal (default) | detailed (see Progress.cs).</summary>
+    public ProgressDetail ProgressDetail => GetString("progressDetail", "normal").ToLowerInvariant() switch
+    {
+        "quiet" => ProgressDetail.Quiet,
+        "detailed" => ProgressDetail.Detailed,
+        _ => ProgressDetail.Normal,
+    };
 
     public static Settings Load()
     {
@@ -93,6 +119,23 @@ sealed class Settings
 
     /// <inheritdoc cref="SaveField(string, bool)"/>
     public void SaveField(string name, string value) => SaveFieldNode(name, JsonValue.Create(value));
+
+    /// <summary>The raw value of a field (null when missing), for the undo history of voice changes.</summary>
+    public JsonNode? GetRaw(string name) => _json[name]?.DeepClone();
+
+    /// <summary>Sets (or, with null, removes) one field here and on disk, like SaveField.</summary>
+    public void SaveRaw(string name, JsonNode? value)
+    {
+        if (value == null)
+        {
+            _json.Remove(name);
+            var onDisk = Load();
+            onDisk._json.Remove(name);
+            onDisk.Save();
+            return;
+        }
+        SaveFieldNode(name, value);
+    }
 
     void SaveFieldNode(string name, JsonNode? value)
     {

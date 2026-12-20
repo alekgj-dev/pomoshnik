@@ -95,6 +95,17 @@ GitHub; Windows ќе праша за дозвола – кликнете „Да
    Ако Помошник веќе работи, јазичињата се отвораат во неговиот Brave.
 
 Ако подоцна некој сајт побара повторна најава, Помошник ќе каже – тогаш повторете ги овие чекори.
+
+**Надградба од постара верзија (со Chrome):** Помошник сега користи Brave со **нов** профил (`brave-profile`
+наместо `chrome-profile`), па најавите од стариот Chrome профил **не важат**. По надградбата **еднаш** најавете
+се повторно на Gmail, Facebook и YouTube (чекорите погоре). Последната страница од инсталацијата тогаш го пишува
+ова со „ВАЖНО“, а штиклирањето гласи „…за ПОВТОРНА најава на сајтови…“.
+
+**Brave без додатоци:** инсталацијата ги исклучува Brave Rewards, Wallet, VPN, Leo (AI), вестите на новото
+јазиче, Talk, Playlist и Tor (Brave правила/policies во `HKCU\Software\Policies\BraveSoftware\Brave`), за NVDA
+да не чита реклами и копчиња што не му требаат. Ова важи и за неговиот сопствен Brave, ако го користи – само ги
+отстранува тие додатоци (во менито Brave може да пишува дека е „управуван од организација“). Деинсталацијата
+ги брише. На YouTube, рекламите што ќе ги пропушти Brave Помошник ги исклучува (без звук) и ги прескокнува.
 Помошник никогаш не внесува лозинки сам.
 
 Не отворајте го тој профил на прелистувачот на друг начин (на пр. со копирана кратенка); користете го само
@@ -128,9 +139,17 @@ GitHub; Windows ќе праша за дозвола – кликнете „Да
   *„Помошникот е подготвен. Држете го десниот Контрол и зборувајте.“*
   NVDA треба да биде вклучен (NVDA се вклучува со **Ctrl+Alt+N**).
 - **Држете го десниот Ctrl и зборувајте**, потоа пуштете. Растечки тон = почна снимањето, опаѓачки тон = заврши.
-- Помошник кажува што прави и што се случило. Додека работи, се слуша тивко „тикнување“ и, ако подолго молчи,
-  тивок пулс; на секои 30 секунди кажува „Сè уште работам.“ Ако на крајот прашува нешто, тонот на крајот се качува.
-- Ако зборува додека Помошник работи, Помошник ја прекинува старата задача и ја прави новата.
+- Помошник кажува што прави и што се случило. На почетокот на подолга задача кажува една реченица што ќе прави
+  („Во ред, ќе ги барам документите во Faks …“). Додека работи, кажува кога почнува нешто ново („Ја читам страницата
+  на Gmail.“), најмногу еднаш на 8 секунди; ако 20 секунди ништо не кажал, кажува што сè уште прави. Се слуша и тивко
+  „тикнување“ и тивок пулс. Ако на крајот прашува нешто, тонот на крајот се качува.
+- **„докаде си“**, **„што правиш“**, **„колку уште“**, **„дали уште работиш“** додека работи – Помошник кажува колку
+  долго работи, што прави сега и што направил досега, а задачата продолжува (не се прекинува).
+- **„помалку детали“** / **„тивко работи“** / **„не ми кажувај сè уште работам“** – помалку зборува додека работи
+  (тивко: само прва реченица и одговорот); **„повеќе детали“** / **„кажувај ми што правиш“** / **„детално“** – кажува
+  секој чекор; **„нормално“** – назад на стандардно. **„исклучи ги потврдите“** / **„вклучи ги потврдите“** – дали на
+  почетокот кажува што ќе прави (прашањата да/не пред испраќање и бришење остануваат). Истото е и во менито на иконата.
+- Ако зборува додека Помошник работи (нешто друго), Помошник ја прекинува старата задача и ја прави новата.
   Ако каже **„стоп“**, **„доста“**, **„откажи“** или **„прекини“**, Помошник запира („Запрено.“).
 - **Кратко притискање на десниот Ctrl** додека Помошник работи – го запира („Запрено.“).
 - **Кратко притискање на десниот Ctrl** кога Помошник не работи – го повторува последното што го кажал.
@@ -342,6 +361,17 @@ with `chrome-profile\`). Sign in to his accounts there once:
 
 If a site later asks to sign in again, Pomoshnik will say so – repeat these steps. Pomoshnik never types passwords.
 
+**Upgrading from an older (Chrome) version:** Pomoshnik now uses Brave with a **new** profile (`brave-profile`
+instead of `chrome-profile`), so the sign-ins from the old Chrome profile **no longer apply**. After the upgrade,
+sign in to Gmail, Facebook and YouTube **once more** (the steps above). The last setup page then says so under
+«ВАЖНО», and its box reads «…за ПОВТОРНА најава на сајтови…».
+
+**Brave without extras:** setup switches off Brave Rewards, Wallet, VPN, Leo (AI), news on the new-tab page, Talk,
+Playlist and Tor (Brave policies under `HKCU\Software\Policies\BraveSoftware\Brave`) so NVDA does not read
+promos and buttons he does not need. This also applies to his own Brave, if he uses one; that is harmless, it only
+removes those features (Brave's menu may say the browser is "managed by your organization"). Uninstalling removes
+them. On YouTube, any ad that gets past Brave is muted and skipped by Pomoshnik, and his volume is restored after it.
+
 Do not open that browser profile any other way (e.g. a copied shortcut); only use «Помошник – најава на сајтови».
 Pomoshnik starts Brave itself when needed, and its tabs and music stay open even after «нов разговор».
 
@@ -370,9 +400,17 @@ deleting email, and changing the calendar or files, are always read back and con
 - Pomoshnik starts with Windows and says «Помошникот е подготвен. Држете го десниот Контрол и зборувајте.»
   NVDA must be running (start NVDA with **Ctrl+Alt+N**).
 - **Hold Right Ctrl and speak**, then release. Rising tone = recording, falling tone = stopped.
-- Pomoshnik says what it is doing and what happened; a soft tick plays for each step, a quiet pulse during long
-  silences, and «Сè уште работам.» ("still working") every 30 seconds. A rising final tone means it asked a question.
-- Speaking while it works stops the old task and starts the new one. Saying **«стоп»**, **«доста»**, **«откажи»**
+- Pomoshnik says what it is doing and what happened. A longer task starts with one sentence of what it will do
+  («Во ред, ќе ги барам документите во Faks …»). While it works it says when it starts something new («Ја читам
+  страницата на Gmail.», at most once every 8 s), and after 20 s of silence what it is still doing. A soft tick plays
+  for each step, a quiet pulse during silences. A rising final tone means it asked a question.
+- **«докаде си»** (how far are you), **«што правиш»**, **«колку уште»**, **«дали уште работиш»** while it works: it says
+  how long it has worked, what it is doing now and what it has done so far; the task goes on (not interrupted).
+- **«помалку детали»** / **«тивко работи»** / **«не ми кажувај сè уште работам»** – less talk while working (quiet: only
+  the first sentence and the answer); **«повеќе детали»** / **«кажувај ми што правиш»** / **«детално»** – every step;
+  **«нормално»** – back to the default. **«исклучи ги потврдите»** / **«вклучи ги потврдите»** – whether it says what it
+  will do at the start (the yes/no questions before sending or deleting stay). Also in the tray icon menu.
+- Speaking anything else while it works stops the old task and starts the new one. Saying **«стоп»**, **«доста»**, **«откажи»**
   or **«прекини»** just stops it («Запрено.»).
 - **Tap Right Ctrl** while it works – it stops («Запрено.»).
 - **Tap Right Ctrl** while it is idle – it repeats the last thing it said.

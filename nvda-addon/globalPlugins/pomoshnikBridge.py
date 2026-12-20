@@ -44,6 +44,11 @@ except ImportError:
 	RateCommand = None
 
 try:
+	from speech.commands import VolumeCommand
+except ImportError:
+	VolumeCommand = None
+
+try:
 	from speech import extensions as _speechExt
 except ImportError:  # NVDA older than 2023.x
 	_speechExt = None
@@ -55,12 +60,18 @@ POLL_EVERY = 0.02  # s; the pipe is polled (PeekNamedPipe), so reading never blo
 USER_CANCEL_WINDOW = 1.0  # s; a speech cancel this soon after one of his keys was caused by him
 RESPEAK_DELAY_MS = 150  # coalesces a burst of NVDA cancels (new window: foreground + focus events)
 CTRL_KEYS = (0x11, 0xA2, 0xA3)  # VK_CONTROL, VK_LCONTROL, VK_RCONTROL: push-to-talk and "stop speaking"
+# NVDA's own speech settings changed by voice (nvdaSet): never so low or so far in one step that he could be left
+# with a voice he cannot understand. Values are NVDA's 0-100 scale.
+NVDA_MIN = {"rate": 10, "volume": 20, "pitch": 10}
+NVDA_MAX = {"rate": 100, "volume": 100, "pitch": 90}
+NVDA_MAX_STEP = 40
 IGNORED_KEYS = (0xE8, 0xFF)  # unassigned / unknown: injected by the app itself to take the foreground, never his
 
 DEFAULT_SETTINGS = {
 	"voice": "pitch",  # "pitch": the assistant speaks with a lower pitch; "same": NVDA's normal voice
 	"pitchOffset": -12,  # added to his configured pitch (NVDA's 0-100 scale), only for the assistant's lines
 	"rateOffset": 0,  # added to his configured rate (clamped -40..40), only for the assistant's lines
+	"volumeOffset": 0,  # added to his configured volume (clamped -50..0), only for the assistant's lines
 	"announceFocus": True,  # after busy, announce the focus once if it changed during busy
 	"countInjectedKeys": False,  # tests only: an injected key counts as his (SendInput in self-tests)
 }
@@ -330,7 +341,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 						self._settings[key] = msg[key]
 				snapshot = dict(self._settings)
 			log.info("Pomoshnik bridge: settings %r" % snapshot)
-		elif t == "nvdaSpeech":
+		elif t in ("nvdaGet", "nvdaSet", "nvdaSpeech"):
 			queueHandler.queueFunction(queueHandler.eventQueue, self._handleNvdaSpeech, msg)
 		elif t == "getFocus":
 			queueHandler.queueFunction(queueHandler.eventQueue, self._handleGetFocus, str(msg.get("reqId", "")))
@@ -467,11 +478,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		seq = []
 		pitch = self._pitchOffset()
 		rate = self._rateOffset()
+		volume = self._volumeOffset()
 		if pitch:
 			seq.append(PitchCommand(offset=pitch))
 		if rate:
 			seq.append(RateCommand(offset=rate))
+		if volume:
+			seq.append(VolumeCommand(offset=volume))
 		seq.append(text)
+		if volume:
+			seq.append(VolumeCommand())
 		if rate:
 			seq.append(RateCommand())
 		if pitch:
@@ -534,6 +550,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			pass
 		return offset
 
+	def _volumeOffset(self):
+		if VolumeCommand is None:
+			return 0
+		with self._lock:
+			rawOffset = self._settings.get("volumeOffset", 0)
+		try:
+			offset = max(-50, min(0, int(rawOffset)))
+		except (TypeError, ValueError):
+			return 0
+		if not offset:
+			return 0
+		try:
+			import synthDriverHandler
+
+			synth = synthDriverHandler.getSynth()
+			if synth is not None and VolumeCommand not in synth.supportedCommands:
+				return 0
+		except Exception:
+			pass
+		return offset
+
 	def _onDone(self, lineId):
 		with self._lock:
 			existed = self._pending.pop(lineId, None) is not None
@@ -582,19 +619,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	# -------------------------------------------------------------------------------------- NVDA speech & focus queries
 
 	def _handleNvdaSpeech(self, msg):
-		"""Main thread: read/adjust NVDA's own synth rate (15..85) and volume (25..100), persist to NVDA config."""
+		"""Main thread: nvdaGet / nvdaSet (and the older nvdaSpeech). Reads NVDA's own speech settings for the current
+		synth and, for nvdaSet, changes rate / volume / pitch / rateBoost live and in config.conf["speech"][synth.name],
+		then saves NVDA's configuration. Absolute values ("rate") or steps ("rateDelta"); bounds: NVDA_MIN..NVDA_MAX and
+		at most NVDA_MAX_STEP points per request, so a voice command can never make NVDA unusable."""
 		reqId = str(msg.get("reqId", ""))
-		currentRate = 0
-		currentVolume = 0
-		synthName = ""
-		voice = ""
+		state = {"t": "nvdaSpeechState", "reqId": reqId, "synth": "", "voice": "", "changed": []}
 		try:
 			import synthDriverHandler
 
 			synth = synthDriverHandler.getSynth()
 			if synth is not None:
-				synthName = str(getattr(synth, "name", "") or "")
-				voice = str(getattr(synth, "voice", "") or "")
+				state["synth"] = str(getattr(synth, "name", "") or "")
+				state["voice"] = str(getattr(synth, "voice", "") or "")
 
 				def _supports(setting):
 					fn = getattr(synth, "isSupported", None)
@@ -605,53 +642,57 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 							return False
 					return hasattr(synth, setting)
 
-				if _supports("rate"):
+				def _save(setting, value):
 					try:
-						curRate = int(getattr(synth, "rate", 50))
-						newRate = None
-						if msg.get("rate") is not None:
-							newRate = int(msg["rate"])
-						elif msg.get("rateDelta") is not None:
-							newRate = curRate + int(msg["rateDelta"])
-						if newRate is not None:
-							newRate = max(15, min(85, newRate))
-							synth.rate = newRate
-							try:
-								config.conf["speech"][synth.name]["rate"] = newRate
-							except Exception:
-								log.debugWarning("Pomoshnik bridge: could not save NVDA rate to config", exc_info=True)
-						currentRate = int(getattr(synth, "rate", curRate))
+						config.conf["speech"][synth.name][setting] = value
 					except Exception:
-						log.exception("Pomoshnik bridge: failed to adjust NVDA rate")
+						log.debugWarning("Pomoshnik bridge: could not save NVDA %s to config" % setting, exc_info=True)
 
-				if _supports("volume"):
+				for setting in ("rate", "volume", "pitch"):
+					if not _supports(setting):
+						state[setting] = None
+						continue
 					try:
-						curVol = int(getattr(synth, "volume", 100))
-						newVol = None
-						if msg.get("volume") is not None:
-							newVol = int(msg["volume"])
-						elif msg.get("volumeDelta") is not None:
-							newVol = curVol + int(msg["volumeDelta"])
-						if newVol is not None:
-							newVol = max(25, min(100, newVol))
-							synth.volume = newVol
-							try:
-								config.conf["speech"][synth.name]["volume"] = newVol
-							except Exception:
-								log.debugWarning("Pomoshnik bridge: could not save NVDA volume to config", exc_info=True)
-						currentVolume = int(getattr(synth, "volume", curVol))
+						cur = int(getattr(synth, setting, 50))
+						new = None
+						if msg.get(setting) is not None:
+							new = int(msg[setting])
+						elif msg.get(setting + "Delta") is not None:
+							new = cur + int(msg[setting + "Delta"])
+						if new is not None:
+							new = max(cur - NVDA_MAX_STEP, min(cur + NVDA_MAX_STEP, new))
+							new = max(NVDA_MIN[setting], min(NVDA_MAX[setting], new))
+							if new != cur:
+								setattr(synth, setting, new)
+								_save(setting, new)
+								state["changed"].append(setting)
+						state[setting] = int(getattr(synth, setting, cur))
 					except Exception:
-						log.exception("Pomoshnik bridge: failed to adjust NVDA volume")
+						log.exception("Pomoshnik bridge: failed to adjust NVDA %s" % setting)
+						state[setting] = None
+				if _supports("rateBoost"):
+					try:
+						if msg.get("rateBoost") is not None:
+							boost = bool(msg["rateBoost"])
+							if boost != bool(getattr(synth, "rateBoost", False)):
+								synth.rateBoost = boost
+								_save("rateBoost", boost)
+								state["changed"].append("rateBoost")
+						state["rateBoost"] = bool(getattr(synth, "rateBoost", False))
+					except Exception:
+						log.exception("Pomoshnik bridge: failed to adjust NVDA rate boost")
+						state["rateBoost"] = None
+				else:
+					state["rateBoost"] = None
+				if state["changed"]:
+					log.info("Pomoshnik bridge: NVDA speech settings changed by voice: %r" % {k: state.get(k) for k in state["changed"]})
+					try:
+						config.conf.save()
+					except Exception:
+						log.debugWarning("Pomoshnik bridge: could not save NVDA configuration", exc_info=True)
 		except Exception:
-			log.exception("Pomoshnik bridge: nvdaSpeech failed")
-		self._send({
-			"t": "nvdaSpeechState",
-			"reqId": reqId,
-			"rate": currentRate,
-			"volume": currentVolume,
-			"synth": synthName,
-			"voice": voice,
-		})
+			log.exception("Pomoshnik bridge: nvdaGet/nvdaSet failed")
+		self._send(state)
 
 	def _handleGetFocus(self, reqId):
 		"""Main thread: report current foreground window and focus object to the app."""

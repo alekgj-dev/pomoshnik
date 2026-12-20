@@ -5,6 +5,8 @@
 .DESCRIPTION
     For each dependency in ARCHITECTURE.md (Node.js >= 20, uv, Brave or Google Chrome fallback, Claude Code, NVDA):
     check it, install it only if it is missing, then refresh PATH from the registry.
+    After the browser, Brave's extras (Rewards, Wallet, VPN, Leo, News, Talk, Playlist, Tor) are switched off by HKCU
+    policies (optional; -CheckOnly only reports them).
     Then (optional, a failure is only a warning) the Macedonian Windows voice RHVoice Suze for SAPI,
     which the app uses only when NVDA is off. Then pre-warm the pinned MCP packages from agent\mcp.template.json and make sure
     Claude Code is logged in (runs `claude auth login` if not).
@@ -606,6 +608,62 @@ function Step-Browser {
     else {
         Say-Bad 'Ниту Brave ниту Google Chrome не можеа да се инсталираат.'
         Add-Problem "Ниту Brave ниту Google Chrome не се инсталираа. $NetHint Ако не помогне, инсталирајте го Brave рачно од brave.com (или Chrome од google.com/chrome)."
+    }
+}
+
+# Brave without its own extras (a blind user hears every button and promo): Rewards, Wallet, VPN, Leo AI, News on the
+# new-tab page, Talk, Playlist and Tor are switched off by Brave's documented policies (brave-core
+# components/policy/resources/templates/policy_definitions/BraveSoftware/*.yaml; support.brave.app "Group Policy").
+# HKCU, no administrator rights; they apply from the next Brave start. Chosen over writing the profile's Preferences
+# file: policies are documented and stable, Brave cannot overwrite them, and they work before the profile exists.
+# They also apply to his own Brave profile, if he has one (they only remove those features); the uninstaller removes
+# the values it finds unchanged. Optional step: a failure is only a warning. The welcome tab and the "make Brave your
+# default browser" prompt are off by launch flags (--no-first-run, --no-default-browser-check in BrowserHost).
+$BravePolicyKey = 'HKCU:\Software\Policies\BraveSoftware\Brave'
+$BravePolicies = [ordered]@{
+    BraveRewardsDisabled = 1
+    BraveWalletDisabled  = 1
+    BraveVPNDisabled     = 1
+    BraveAIChatEnabled   = 0
+    BraveNewsDisabled    = 1
+    BraveTalkDisabled    = 1
+    BravePlaylistEnabled = 0
+    TorDisabled          = 1
+}
+
+function Get-BravePolicyMissing {
+    $props = Get-ItemProperty -Path $BravePolicyKey -ErrorAction SilentlyContinue
+    @(foreach ($name in $BravePolicies.Keys) {
+        $value = if ($props) { $props.$name } else { $null }
+        if ($null -eq $value -or [int]$value -ne $BravePolicies[$name]) { $name }
+    })
+}
+
+function Step-BravePolicies {
+    Say 'Проверувам поставки на Brave (без Rewards, Wallet, VPN, Leo, News)… ' -NoNewline
+    $missing = Get-BravePolicyMissing
+    if ($missing.Count -eq 0) { Say-Ok 'веќе се поставени'; return }
+    if ($CheckOnly) {
+        Say-Warn "не се поставени: $($missing -join ', ')"
+        Write-Log "Brave policies missing: $($missing -join ', ')"
+        return
+    }
+    try {
+        if (-not (Test-Path $BravePolicyKey)) { [void](New-Item -Path $BravePolicyKey -Force) }
+        foreach ($name in $missing) {
+            [void](New-ItemProperty -Path $BravePolicyKey -Name $name -PropertyType DWord -Value $BravePolicies[$name] -Force)
+        }
+        $left = Get-BravePolicyMissing
+        if ($left.Count -eq 0) {
+            Say-Ok "Готово ($($missing.Count) поставки)."
+            Write-Log "Brave policies set: $($missing -join ', ')"
+        } else {
+            Say-Warn "не се поставија: $($left -join ', ')"
+            Write-Log "Brave policies still missing: $($left -join ', ')"
+        }
+    } catch {
+        Say-Warn 'не можеа да се постават (Brave ќе работи, но со своите додатоци).'
+        Write-Log "Brave policies failed: $_"
     }
 }
 
@@ -1530,6 +1588,7 @@ try {
     Step-Node
     Step-Uv
     Step-Browser
+    Step-BravePolicies
     Step-Claude
     Step-Nvda
     # Before the language step: if it stops NVDA, the language step finds NVDA stopped and Start-PendingNvda

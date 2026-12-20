@@ -16,7 +16,7 @@ static class AppPaths
     public static string? DataDirOverride =>
         Environment.GetEnvironmentVariable("POMOSHNIK_DATA_DIR") is { Length: > 0 } custom ? custom : null;
 
-    static string LocalData => DataDirOverride ?? DefaultLocalData;
+    public static string LocalData => DataDirOverride ?? DefaultLocalData;
 
     /// <summary>Roaming data: settings.json, contacts.json, profile.json.</summary>
     static string RoamingData => DataDirOverride ??

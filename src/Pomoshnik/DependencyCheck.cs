@@ -166,6 +166,8 @@ static class DependencyCheck
                 StandardOutputEncoding = Encoding.UTF8,
             };
             foreach (var a in args) psi.ArgumentList.Add(a);
+            // Same Claude account as the tray app (settings.json "claudeConfigDir"), so "claude logged in" checks the right one.
+            if (Settings.Load().ClaudeConfigDir is { Length: > 0 } configDir) psi.Environment["CLAUDE_CONFIG_DIR"] = configDir;
             using var process = Process.Start(psi)!;
             var output = process.StandardOutput.ReadToEndAsync();
             _ = process.StandardError.ReadToEndAsync();
